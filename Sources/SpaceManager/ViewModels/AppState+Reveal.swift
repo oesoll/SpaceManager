@@ -10,6 +10,10 @@ extension AppState {
         if selectedWorkspace?.id != workspace.id { selectWorkspace(workspace) }
         let deadline = Date().addingTimeInterval(8)
         var openedTab = false
+        // 앱이 아는 배치는 파일 감시로 따라오므로 방금 바뀐 것을 아직 모를 수 있다. 처음 못 찾으면 다시 읽고 한 번 더
+        // 본 뒤에야 새 탭을 연다 — 바로 열면 세션 층이 "이미 보인다"며 거절했고, 그게 그대로 실패로 돌아갔다
+        // (11/21: 방금 붙인 칸을 sm show가 못 찾음).
+        var reloaded = false
         var finished = false
         func finish(_ result: Result<(tab: String, pane: String), SessionLayer.Failure>) {
             guard !finished else { return }
@@ -31,10 +35,16 @@ extension AppState {
                     finish(.success((layout.tab(containing: pane)?.id ?? "", pane)))
                     return
                 }
-                if !openedTab {
+                if !reloaded {
+                    reloaded = true
+                    LayoutDirectory.shared.reloadLocal()
+                } else if !openedTab {
                     openedTab = true
                     runLayoutCommand(["tab", "new", "--focus", "--attach", name], layout: layout) { result in
-                        if case .failure(let failure) = result { finish(.failure(failure)) }
+                        // "이미 보인다": 세션 층에는 그 칸이 있다 — 앱의 배치가 따라오면 아래에서 찾는다.
+                        if case .failure(let failure) = result, !failure.message.contains("already shown") {
+                            finish(.failure(failure))
+                        }
                         // 성공이면 배치 파일(원격은 watch)이 곧 새 탭을 가져온다 — 아래에서 다시 찾는다.
                     }
                 }

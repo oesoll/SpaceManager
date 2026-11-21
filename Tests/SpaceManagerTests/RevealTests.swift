@@ -71,6 +71,23 @@ final class RevealTests: XCTestCase {
         XCTAssertEqual(place.pane, "p-c")
     }
 
+    /// 방금 붙인 칸을 앱이 아직 모를 때(파일 감시가 늦다): 새 탭을 만들지 않고 다시 읽어 그 칸을 찾는다(11/21).
+    func testRevealFindsAPaneTheAppHasNotReadYet() throws {
+        let host = PeerDirectory.shared.localHostName
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".smux/state/sm/workspaces")
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("work/flat")
+        try """
+        {"workspace": "flat", "host": "\(host)", "cwd": "\(dir.path)", "version": 2, "active_tab": "t-main",
+         "tabs": [{"id": "t-main", "name": "main", "focus": "p-a", "root": {"pane": "p-a"}},
+                  {"id": "t-late", "name": "late", "focus": "p-e", "root": {"pane": "p-e"}}],
+         "panes": {"p-a": {"session": "flat-main"}, "p-e": {"session": "flat-late"}}}
+        """.write(to: folder.appendingPathComponent("flat.json"), atomically: true, encoding: .utf8)
+        XCTAssertNil(LayoutDirectory.shared.layouts[key]?.panes["p-e"], "the app must not have read it yet")
+        let place = try XCTUnwrap(reveal("flat-late")).get()
+        XCTAssertEqual(place.pane, "p-e")
+        XCTAssertEqual(place.tab, "t-late")
+    }
+
     /// 어느 패널에도 없으면 새 탭에 붙이려 한다. 이 격리 환경에는 세션 층이 없어 그 명령의 실패가 돌아온다.
     func testRevealOpensANewTabWhenNoPaneShowsIt() throws {
         let outcome = try XCTUnwrap(reveal("flat-ghost"))
