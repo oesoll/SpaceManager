@@ -27,7 +27,9 @@ struct WorkspaceListView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        // 줄 사이 2pt는 줄이 위아래 1pt씩 나눠 가진다(WorkspaceRow). 간격을 VStack에 두면 그 틈을 누른 클릭이
+        // 어느 줄에도 안 닿았다(11/29 진단: 14:10·14:47 두 번, 다시 눌러야 들어갔다).
+        VStack(alignment: .leading, spacing: 0) {
             if appState.workspaces.isEmpty {
                 Text("워크스페이스가 없습니다")
                     .font(.system(size: 12, weight: .medium))
@@ -400,6 +402,8 @@ struct WorkspaceRow: View {
                     .fill(Color(isSelected ? Chrome.selection : Chrome.hover))
             }
         }
+        // 보이는 줄 사이 간격도 누르는 영역이다(WorkspaceListView의 spacing 0과 짝).
+        .padding(.vertical, 1)
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
         .help("\(workspace.name)\n\(workspace.isRemote ? (workspace.remoteHost ?? "") + ":" : "")\(workspace.rootPath)")
