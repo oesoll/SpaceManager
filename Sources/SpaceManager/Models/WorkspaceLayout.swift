@@ -214,6 +214,38 @@ indirect enum LayoutNode: Decodable, Equatable {
         }
     }
 
+    /// 패널 하나를 뺀 트리. 혼자 남은 가지는 접고(그 몫은 자리에 남는다), 남은 형제가 뺀 몫을 비율대로 나눠 갖는다.
+    /// 마지막 패널을 빼면 nil.
+    func removing(_ pane: String) -> LayoutNode? {
+        switch self {
+        case .pane(let id, _):
+            return id == pane ? nil : self
+        case .split(let dir, let children, let size):
+            let kept = children.compactMap { $0.removing(pane) }
+            if kept.isEmpty { return nil }
+            if kept.count == 1 { return kept[0].withSize(size) }
+            let before = children.map(\.size).reduce(0, +), after = kept.map(\.size).reduce(0, +)
+            let scale = after > 0 ? before / after : 1
+            return .split(dir: dir, children: kept.map { $0.withSize($0.size * scale) }, size: size)
+        }
+    }
+
+    /// 끌어 온 패널을 다른 패널의 한쪽에 붙인 트리(`sm move PANE --beside OTHER --left`와 같은 모양). 패널 id는 그대로다.
+    func docking(_ pane: String, beside target: String, side: PaneSide) -> LayoutNode {
+        guard pane != target, paneIDs.contains(target), let rest = removing(pane) else { return self }
+        return rest.inserting(pane, beside: target, dir: side.dir, after: side.after)
+    }
+
+    /// 몫은 보지 않고 모양(방향·순서·패널)만 같은가. 놓아도 달라지지 않는 자리에는 명령을 보내지 않는다.
+    func sameArrangement(as other: LayoutNode) -> Bool {
+        switch (self, other) {
+        case (.pane(let a, _), .pane(let b, _)): return a == b
+        case (.split(let d1, let c1, _), .split(let d2, let c2, _)):
+            return d1 == d2 && c1.count == c2.count && zip(c1, c2).allSatisfy { $0.sameArrangement(as: $1) }
+        default: return false
+        }
+    }
+
     /// 포커스된 잎 옆에 아직 데이터에 없는 자리를 끼운 미리보기(고르는 상자용).
     /// 부모가 같은 방향이면 그 줄에 끼우고(그 칸의 몫을 반으로), 아니면 그 잎을 둘로 나눈다.
     func inserting(_ newPane: String, beside target: String, dir: Direction, after: Bool = true) -> LayoutNode {
@@ -238,6 +270,24 @@ indirect enum LayoutNode: Decodable, Equatable {
             return .split(dir: childDir, children: children.map { $0.inserting(newPane, beside: target, dir: dir, after: after) },
                           size: size)
         }
+    }
+}
+
+/// 끌어 온 패널을 붙일 쪽. 값은 세션 층의 플래그 이름이다(`sm move --beside X --left`).
+enum PaneSide: String, CaseIterable {
+    case left, right, up, down
+
+    var dir: LayoutNode.Direction { self == .left || self == .right ? .row : .col }
+    var after: Bool { self == .right || self == .down }
+
+    /// 다른 패널 위에서 손이 놓인 자리: 가장자리에서 `edge`(패널 폭·높이의 비율) 안쪽이면 가장 가까운 쪽,
+    /// 가운데면 nil(자리 바꾸기). 맥·윈도우의 창 붙이기처럼 놓을 쪽이 손 아래에서 정해진다(SEOL 12/03).
+    static func at(_ point: CGPoint, in frame: CGRect, edge: CGFloat = 0.3) -> PaneSide? {
+        guard frame.width > 0, frame.height > 0 else { return nil }
+        let x = (point.x - frame.minX) / frame.width, y = (point.y - frame.minY) / frame.height
+        let distances: [(PaneSide, CGFloat)] = [(.left, x), (.right, 1 - x), (.up, y), (.down, 1 - y)]
+        guard let nearest = distances.min(by: { $0.1 < $1.1 }), nearest.1 < edge else { return nil }
+        return nearest.0
     }
 }
 

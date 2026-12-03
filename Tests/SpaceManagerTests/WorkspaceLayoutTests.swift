@@ -71,6 +71,52 @@ final class WorkspaceLayoutTests: XCTestCase {
         XCTAssertNil(WorkspaceLayout.Pane(session: nil, shell: true).agent(layoutHost: "mac"))
     }
 
+    /// 끌어 온 패널을 다른 패널의 한쪽에 붙이기. 세션 층(`sm move --beside`, tests/test_sm_layout.py)과 같은 경우·같은 답.
+    func testDockingAPaneBesideAnotherMatchesTheSessionLayer() {
+        func row(_ kids: [(String, Double)]) -> LayoutNode {
+            .split(dir: .row, children: kids.map { .pane(id: $0.0, size: $0.1) }, size: 1)
+        }
+        func leaves(_ node: LayoutNode) -> [String: CGRect] { node.frames(in: CGRect(x: 0, y: 0, width: 1000, height: 1000), gap: 0) }
+        func assertSameFrames(_ a: LayoutNode, _ b: LayoutNode, file: StaticString = #filePath, line: UInt = #line) {
+            let fa = leaves(a), fb = leaves(b)
+            XCTAssertEqual(Set(fa.keys), Set(fb.keys), file: file, line: line)
+            for (id, frame) in fa {
+                guard let other = fb[id] else { continue }
+                XCTAssertEqual(frame.minX, other.minX, accuracy: 1, file: file, line: line)
+                XCTAssertEqual(frame.minY, other.minY, accuracy: 1, file: file, line: line)
+                XCTAssertEqual(frame.width, other.width, accuracy: 1, file: file, line: line)
+                XCTAssertEqual(frame.height, other.height, accuracy: 1, file: file, line: line)
+            }
+        }
+        let abc = row([("A", 0.5), ("B", 0.25), ("C", 0.25)])
+        // 1. A를 B 오른쪽으로 → B · A · C
+        assertSameFrames(abc.docking("A", beside: "B", side: .right), row([("B", 0.25), ("A", 0.25), ("C", 0.5)]))
+        // 2. C를 A 아래로 → (A / C) · B
+        assertSameFrames(abc.docking("C", beside: "A", side: .down),
+                         .split(dir: .row, children: [.split(dir: .col, children: [.pane(id: "A", size: 0.5), .pane(id: "C", size: 0.5)],
+                                                             size: 0.666667),
+                                                      .pane(id: "B", size: 0.333333)], size: 1))
+        // 3. C를 A 왼쪽으로 → C · A · B
+        let abc2 = row([("A", 0.25), ("B", 0.25), ("C", 0.5)])
+        assertSameFrames(abc2.docking("C", beside: "A", side: .left), row([("C", 0.25), ("A", 0.25), ("B", 0.5)]))
+        // 6. 이미 그 자리이거나 자기 자신: 모양이 같아 명령을 보내지 않는다
+        XCTAssertTrue(abc2.docking("B", beside: "A", side: .right).sameArrangement(as: abc2))
+        XCTAssertEqual(abc2.docking("A", beside: "A", side: .left), abc2)
+        XCTAssertFalse(abc.docking("A", beside: "B", side: .right).sameArrangement(as: abc))
+        // 마지막 패널은 뺄 수 없다
+        XCTAssertNil(LayoutNode.pane(id: "A", size: 1).removing("A"))
+    }
+
+    /// 손이 놓인 자리 → 붙일 쪽. 가장자리 30% 안이면 가까운 쪽, 가운데면 자리 바꾸기(nil).
+    func testDropSideFollowsTheNearestEdge() {
+        let frame = CGRect(x: 100, y: 100, width: 400, height: 200)
+        XCTAssertEqual(PaneSide.at(CGPoint(x: 120, y: 200), in: frame), .left)
+        XCTAssertEqual(PaneSide.at(CGPoint(x: 480, y: 200), in: frame), .right)
+        XCTAssertEqual(PaneSide.at(CGPoint(x: 300, y: 110), in: frame), .up)
+        XCTAssertEqual(PaneSide.at(CGPoint(x: 300, y: 290), in: frame), .down)
+        XCTAssertNil(PaneSide.at(CGPoint(x: 300, y: 200), in: frame))
+    }
+
     func testPendingPaneIsInsertedBesideTheFocusedPane() {
         let row = LayoutNode.split(dir: .row, children: [.pane(id: "a", size: 0.5), .pane(id: "b", size: 0.5)], size: 1)
         XCTAssertEqual(row.inserting("n", beside: "a", dir: .row).paneIDs, ["a", "n", "b"])

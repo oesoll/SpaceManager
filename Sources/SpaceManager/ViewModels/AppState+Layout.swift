@@ -272,6 +272,17 @@ extension AppState {
         }
     }
 
+    /// 끌어 온 패널을 다른 패널의 한쪽에 붙인다(`sm move PANE --beside OTHER --left`). 붙인 모양을 결과가 올 때까지 먼저
+    /// 그린다. 실패하면(옛 세션 층이 이 명령을 모르는 기기 등) 미리 그린 모양을 걷어 카드가 제자리로 돌아간다.
+    func dockLayoutPane(_ pane: String, beside target: String, side: PaneSide, tab: WorkspaceLayout.Tab, in layout: WorkspaceLayout) {
+        let root = tab.root.docking(pane, beside: target, side: side)
+        guard !root.sameArrangement(as: tab.root) else { return }  // 이미 그 자리
+        layoutInteraction.rootOverride = (LayoutInteraction.tabKey(layout, tab.id), tab.id, root, layout.version + 1)
+        runLayoutCommand(["move", pane, "--beside", target, "--" + side.rawValue], layout: layout) { result in
+            if case .failure = result { self.layoutInteraction.rootOverride = nil }
+        }
+    }
+
     /// tmux에 남은 에이전트를 같은 대화 그대로 sm 세션으로(세션 층의 migrate). 배치는 세션 층이 고친다.
     func migrateToSessionLayer(_ name: String, host: String) {
         SessionLayer.run(["migrate", name + "@" + host, "--json"]) { result in

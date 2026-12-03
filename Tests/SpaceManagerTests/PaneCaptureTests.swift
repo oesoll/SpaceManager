@@ -117,6 +117,9 @@ final class PaneCaptureTests: XCTestCase {
         if ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"] == "swap" {
             try dragToSwap(appState: appState, layout: layout, window: window, out: out)
         }
+        if ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"] == "dock" {
+            try dragToDock(appState: appState, layout: layout, window: window, out: out)
+        }
         if ProcessInfo.processInfo.environment["SM_CAPTURE_SPLIT"] == "1" {
             try measureSplitMotion(appState: appState, layout: layout, workspace: workspace, window: window, out: out)
         }
@@ -244,6 +247,57 @@ final class PaneCaptureTests: XCTestCase {
         if let end = try? capture(window) {
             try NSBitmapImageRep(cgImage: end).representation(using: .png, properties: [:])?
                 .write(to: out.appendingPathComponent("swap-dropped.png"))
+        }
+    }
+
+    /// 오른쪽 위 패널(p-b)을 잡아 왼쪽 패널(p-a)의 아래 가장자리 쪽에 놓는다 — 맥·윈도우의 창 붙이기처럼 그 아래에
+    /// 붙어야 한다(SEOL 12/03). 끄는 도중에는 놓일 자리가 미리 보이고(dock-dragging.png), 놓으면 `sm move --beside`의
+    /// 모양이 먼저 그려진다(dock-dropped.png). 가운데에 놓는 자리 바꾸기는 dragToSwap이 본다.
+    @MainActor
+    private func dragToDock(appState: AppState, layout: WorkspaceLayout, window: NSWindow, out: URL) throws {
+        let content = try XCTUnwrap(window.contentView)
+        let area = CGRect(x: 200, y: 8, width: content.bounds.width - 208, height: content.bounds.height - 16)
+        let leftWidth = ((area.width - 8) * 0.55).rounded()
+        let left = CGRect(x: area.minX, y: area.minY, width: leftWidth, height: area.height)
+        let right = CGRect(x: area.minX + leftWidth + 8, y: area.minY, width: area.width - leftWidth - 8, height: area.height)
+        let grab = CGPoint(x: right.midX - 60, y: right.minY + 3)
+        let drop = CGPoint(x: left.midX, y: left.maxY - left.height * 0.1)   // p-a의 아래 가장자리 쪽
+        func event(_ type: NSEvent.EventType, _ point: CGPoint) {
+            let location = NSPoint(x: point.x, y: content.bounds.height - point.y)
+            if let e = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                          pressure: type == .leftMouseUp ? 0 : 1) {
+                NSApp.sendEvent(e)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.016))
+        }
+        let log = URL(fileURLWithPath: NSHomeDirectory() + "/sm-session-calls.txt")
+        let stub = URL(fileURLWithPath: NSHomeDirectory() + "/.smux/bin/sm-session")
+        try FileManager.default.createDirectory(at: stub.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\necho \"$*\" >> '\(log.path)'\necho '{}'\n".write(to: stub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+        defer { try? FileManager.default.removeItem(at: stub) }
+        event(.leftMouseDown, grab)
+        for step in 1...24 {
+            let t = CGFloat(step) / 24
+            event(.leftMouseDragged, CGPoint(x: grab.x + (drop.x - grab.x) * t, y: grab.y + (drop.y - grab.y) * t))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        if let mid = try? capture(window) {
+            try NSBitmapImageRep(cgImage: mid).representation(using: .png, properties: [:])?
+                .write(to: out.appendingPathComponent("dock-dragging.png"))
+        }
+        event(.leftMouseUp, drop)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let held = try XCTUnwrap(appState.layoutInteraction.rootOverride, "dropping on a pane's edge did not dock")
+        let tab = try XCTUnwrap(layout.tabs.first { $0.id == "t-main" })
+        XCTAssertTrue(held.root.sameArrangement(as: tab.root.docking("p-b", beside: "p-a", side: .down)))
+        let calls = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        XCTAssertTrue(calls.contains("move p-b --beside p-a --down"), calls)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        if let end = try? capture(window) {
+            try NSBitmapImageRep(cgImage: end).representation(using: .png, properties: [:])?
+                .write(to: out.appendingPathComponent("dock-dropped.png"))
         }
     }
 

@@ -11,9 +11,10 @@ enum TabPanesView {
 /// 패널 하나 = 카드 하나. 터미널이 카드 위 끝까지 차고, 이름표는 우상단에 떠 있는 작은 캡슐이다(SEOL 11/15).
 /// 예전에는 카드 윗머리 한 줄을 이름표가 통째로 썼다.
 ///
-/// 캡슐이나 카드 윗가장자리를 잡고 끌면 카드가 손을 1:1로 따라온다(잡은 자리를 지킨다). 다른 패널 위에서
-/// 놓으면 두 패널이 자리를 바꾸고(`sm swap`), 빈 데서 놓으면 제자리로 돌아간다. 몇 pt 움직이기 전에는 끌기로
-/// 보지 않는다 — 캡슐을 눌러 포커스만 옮기려던 손이 카드를 흔들지 않게.
+/// 캡슐이나 카드 윗가장자리를 잡고 끌면 카드가 손을 1:1로 따라온다(잡은 자리를 지킨다). 다른 패널의 가장자리 쪽에
+/// 놓으면 그쪽에 붙고(`sm move --beside`, 맥·윈도우의 창 붙이기처럼 놓일 자리가 미리 보인다), 가운데에 놓으면 두
+/// 패널이 자리를 바꾸고(`sm swap`), 빈 데서 놓으면 제자리로 돌아간다. 몇 pt 움직이기 전에는 끌기로 보지 않는다 —
+/// 캡슐을 눌러 포커스만 옮기려던 손이 카드를 흔들지 않게.
 private struct PaneCard: View {
     @ObservedObject var session: TerminalSession
     let badge: PaneBadge
@@ -376,8 +377,8 @@ struct LayoutTabView: View {
     /// 겹쳐 둔 탭 가운데 지금 보이는 탭인가. 숨은 탭은 포커스 테두리·호버·클릭·키 입력을 받지 않는다.
     var isShown = true
     @State private var drag: (path: [Int], sizes: [Double])?
-    /// 끌어서 자리를 바꾸는 중인 카드: 손이 움직인 만큼, 지금 손이 올라 있는 다른 패널.
-    @State private var swap: (pane: String, translation: CGSize, target: String?)?
+    /// 끌어서 옮기는 중인 카드: 손이 움직인 만큼, 지금 손이 올라 있는 다른 패널, 그 패널의 어느 쪽(nil = 가운데, 자리 바꾸기).
+    @State private var swap: (pane: String, translation: CGSize, target: String?, side: PaneSide?)?
     @State private var swapTransition: Int?
     @Environment(\.bottomNotch) private var notch
     @EnvironmentObject private var terminalLayout: TerminalLayoutTransition
@@ -465,6 +466,21 @@ struct LayoutTabView: View {
                             .zIndex(lifted ? 3 : id == pending?.paneID ? 0 : id == zoomed ? 2 : 1)
                     }
                 }
+                // 가장자리에 놓으면 끌던 패널이 자리 잡을 곳. 끌리는 카드 바로 아래에 깔린다.
+                if let current = swap, let target = current.target, let side = current.side,
+                   let landing = tree.docking(current.pane, beside: target, side: side)
+                    .frames(in: bounds, gap: TabPanesView.gap)[current.pane] {
+                    RoundedRectangle(cornerRadius: TabPanesView.radius, style: .continuous)
+                        .fill(Color(Chrome.accent).opacity(0.14))
+                        .overlay(RoundedRectangle(cornerRadius: TabPanesView.radius, style: .continuous)
+                            .strokeBorder(Color(Chrome.accent).opacity(0.85), lineWidth: 2))
+                        .frame(width: landing.width, height: landing.height)
+                        .offset(x: landing.minX, y: landing.minY)
+                        .allowsHitTesting(false)
+                        .zIndex(2.5)
+                        .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 1.0), value: landing)
+                        .accessibilityHidden(true)
+                }
                 ForEach(Array(boundaries.enumerated()), id: \.offset) { _, boundary in
                     LayoutGapHandle(boundary: boundary) { point in
                         drag = (boundary.path, boundary.sizes(at: point, gap: TabPanesView.gap))
@@ -521,7 +537,7 @@ struct LayoutTabView: View {
                      cuts: cuts,
                      drag: isShown && multiple && zoomed == false && pending == nil ? swapHandlers(for: id, frames: frames, origin: origin) : nil,
                      isLifted: swap?.pane == id,
-                     isDropTarget: swap?.target == id)
+                     isDropTarget: swap?.target == id && swap?.side == nil)
         }
     }
 
@@ -536,13 +552,17 @@ struct LayoutTabView: View {
                 if isShown { swapTransition = terminalLayout.begin() }
                 if focused != id { appState.focusLayoutPane(id, in: layout) }
             }
-            let target = frames.first { $0.key != id && $0.value.contains(location) }?.key
-            swap = (id, translation, target)
+            let hit = frames.first { $0.key != id && $0.value.contains(location) }
+            swap = (id, translation, hit?.key, hit.flatMap { PaneSide.at(location, in: $0.value) })
         }, ended: {
             guard let current = swap else { return }
             let spring = reduceMotion ? Animation.easeOut(duration: 0.15) : Self.layoutSpring
             if let target = current.target {
-                appState.swapLayoutPanes(current.pane, target, tab: tab, in: layout)
+                if let side = current.side {
+                    appState.dockLayoutPane(current.pane, beside: target, side: side, tab: tab, in: layout)
+                } else {
+                    appState.swapLayoutPanes(current.pane, target, tab: tab, in: layout)
+                }
             }
             withAnimation(spring) { swap = nil }
             let transition = swapTransition
