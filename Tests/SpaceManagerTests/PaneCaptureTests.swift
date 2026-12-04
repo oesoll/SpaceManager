@@ -251,7 +251,7 @@ final class PaneCaptureTests: XCTestCase {
     }
 
     /// 오른쪽 위 패널(p-b)을 잡아 왼쪽 패널(p-a)의 아래 가장자리 쪽에 놓는다 — 맥·윈도우의 창 붙이기처럼 그 아래에
-    /// 붙어야 한다(SEOL 12/03). 끄는 도중에는 놓일 자리가 미리 보이고(dock-dragging.png), 놓으면 `sm move --beside`의
+    /// 붙어야 한다(12/03). 끄는 도중에는 놓일 자리가 미리 보이고(dock-dragging.png), 놓으면 `sm move --beside`의
     /// 모양이 먼저 그려진다(dock-dropped.png). 가운데에 놓는 자리 바꾸기는 dragToSwap이 본다.
     @MainActor
     private func dragToDock(appState: AppState, layout: WorkspaceLayout, window: NSWindow, out: URL) throws {

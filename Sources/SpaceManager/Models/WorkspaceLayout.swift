@@ -281,7 +281,7 @@ enum PaneSide: String, CaseIterable {
     var after: Bool { self == .right || self == .down }
 
     /// 다른 패널 위에서 손이 놓인 자리: 가장자리에서 `edge`(패널 폭·높이의 비율) 안쪽이면 가장 가까운 쪽,
-    /// 가운데면 nil(자리 바꾸기). 맥·윈도우의 창 붙이기처럼 놓을 쪽이 손 아래에서 정해진다(SEOL 12/03).
+    /// 가운데면 nil(자리 바꾸기). 맥·윈도우의 창 붙이기처럼 놓을 쪽이 손 아래에서 정해진다(12/03).
     static func at(_ point: CGPoint, in frame: CGRect, edge: CGFloat = 0.3) -> PaneSide? {
         guard frame.width > 0, frame.height > 0 else { return nil }
         let x = (point.x - frame.minX) / frame.width, y = (point.y - frame.minY) / frame.height
