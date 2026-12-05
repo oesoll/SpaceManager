@@ -26,13 +26,17 @@ extension AppState {
         }
         func attempt() {
             guard !finished else { return }
+            guard selectedWorkspace?.id == workspace.id else {
+                finish(.failure(.init(message: "The selected workspace changed before reveal finished.")))
+                return
+            }
             if let layout = LayoutDirectory.shared.layouts[key] {
-                if let pane = paneShowing(in: layout) {
+                if let pane = paneShowing(in: layout), let tab = layout.tab(containing: pane) {
                     focusLayoutPane(pane, in: layout)
                     let terminal = layoutTerminals.session(for: pane, in: layout, workspace: workspace)
                     // 다른 탭이었다면 그 탭이 앞에 나온 다음 차례에 키를 받는다(숨은 탭의 터미널은 키를 받지 않는다).
-                    DispatchQueue.main.async { terminal.focusTerminal() }
-                    finish(.success((layout.tab(containing: pane)?.id ?? "", pane)))
+                    terminal.focusTerminal { self.mayFocusLayoutTab(tab.id, workspaceID: workspace.id, layoutKey: key, pane: pane) }
+                    finish(.success((tab.id, pane)))
                     return
                 }
                 if !reloaded {

@@ -19,10 +19,21 @@ struct AgentTerminalView: View {
         } else {
             // 재연결 중에도 터미널을 그대로 둔다 — 끊기기 전 마지막 화면 위에 문구만 얹는다.
             SessionTerminalWrapper(session: session)
+                .overlay(alignment: .bottom) {
+                    if session.isReconnecting && session.stageDirector != nil {
+                        Text("다시 연결하는 중")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.regularMaterial, in: Capsule())
+                            .padding(.bottom, 10)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .overlay(alignment: .topTrailing) {
-                    // 무대가 맡은 패널은 무대가 "연결 중"을 보인다(얼린 화면·막·빛·글).
                     if session.isReconnecting && session.stageDirector == nil {
-                        ReconnectingBadge(detail: nil) {
+                        ReconnectingBadge {
                             session.reconnectIfNeeded()
                         }
                     }
@@ -35,7 +46,6 @@ struct AgentTerminalView: View {
 /// 화면의 일부로 읽히게 한다. 애니메이션은 없다 — 호스트가 잠든 동안 몇 시간이고 떠 있을
 /// 수 있어, 프레임마다 메인 스레드를 깨우는 표시는 그 시간 내내 CPU를 쓴다.
 private struct ReconnectingBadge: View {
-    let detail: String?
     let retryNow: () -> Void
 
     /// terminal.html의 xterm 설정(D2Coding 우선, 13pt)과 맞춘다.
@@ -43,16 +53,17 @@ private struct ReconnectingBadge: View {
         ?? NSFont.monospacedSystemFont(ofSize: 13, weight: .regular))
 
     var body: some View {
-        Text(" 연결 재시도 중… ")
-            .font(Self.font)
-            .foregroundColor(Color(red: 0x1e / 255, green: 0x1e / 255, blue: 0x1e / 255))
-            .background(Color.reconnectAmber)
-            .padding(.top, 2)
-            .padding(.trailing, 16)
-            .onTapGesture(perform: retryNow)
-            .help(detail.map { "\($0)\n클릭하면 바로 다시 연결합니다" } ?? "클릭하면 바로 다시 연결합니다")
-            .accessibilityLabel("원격 연결 재시도 중")
-            .accessibilityAddTraits(.isButton)
+        Button(action: retryNow) {
+            Text(" 연결 재시도 중… ")
+                .font(Self.font)
+                .foregroundColor(Color(red: 0x1e / 255, green: 0x1e / 255, blue: 0x1e / 255))
+                .background(Color.reconnectAmber)
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 2)
+        .padding(.trailing, 16)
+        .help("클릭하면 바로 다시 연결합니다")
+        .accessibilityLabel("연결 재시도 중")
     }
 }
 
@@ -63,6 +74,7 @@ private struct ReconnectingBadge: View {
 /// 겹쳐 둔 배치 탭 가운데 지금 보이는 탭 안인가(`LayoutTabView`가 정한다). 기본은 보인다.
 private struct PaneShownKey: EnvironmentKey { static let defaultValue = true }
 private struct PaneFocusedKey: EnvironmentKey { static let defaultValue = true }
+private struct PaneFocusIsCurrentKey: EnvironmentKey { static let defaultValue: () -> Bool = { true } }
 
 extension EnvironmentValues {
     var paneShown: Bool {
@@ -74,6 +86,11 @@ extension EnvironmentValues {
         get { self[PaneFocusedKey.self] }
         set { self[PaneFocusedKey.self] = newValue }
     }
+
+    var paneFocusIsCurrent: () -> Bool {
+        get { self[PaneFocusIsCurrentKey.self] }
+        set { self[PaneFocusIsCurrentKey.self] = newValue }
+    }
 }
 
 struct SessionTerminalWrapper: NSViewRepresentable {
@@ -81,6 +98,7 @@ struct SessionTerminalWrapper: NSViewRepresentable {
     @EnvironmentObject private var terminalLayout: TerminalLayoutTransition
     @Environment(\.paneShown) private var shown
     @Environment(\.paneFocused) private var isFocused
+    @Environment(\.paneFocusIsCurrent) private var focusIsCurrent
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
@@ -104,15 +122,15 @@ struct SessionTerminalWrapper: NSViewRepresentable {
         host.animatesTransitions = !reduceMotion
         if let director = session.stageDirector {
             // 세션 패널: 표면 대신 무대를 둔다. 보이는 패널만 무대를 깨운다(보는 것이 곧 깨우기).
-            director.stage.isShown = shown
             host.showStage(director.stage)
-            if shown { director.begin() }
+            host.present(director, shown: shown)
             return host
         }
         guard !waitsUntilShown else { return host }
         let terminal = session.getOrCreateTerminal()
         terminal.isShown = shown
         host.show(terminal)
+        host.setInputSuspended(session.isReconnecting)
         return host
     }
 
@@ -121,22 +139,22 @@ struct SessionTerminalWrapper: NSViewRepresentable {
         terminalLayout.attach(host)
         host.animatesTransitions = !reduceMotion
         if let director = session.stageDirector {
-            director.stage.isShown = shown
             let changed = host.showStage(director.stage)
-            if shown {
-                let starting = !director.isActive
-                director.begin()
-                if isFocused && (changed || starting) && host.window != nil { session.focusTerminal() }
+            let starting = !director.isActive
+            host.present(director, shown: shown)
+            if director.isPresented && isFocused && (changed || starting) {
+                session.focusTerminal(ifCurrent: focusIsCurrent)
             }
             return
         }
         guard !waitsUntilShown else { return }
         let terminal = session.getOrCreateTerminal()
         terminal.isShown = shown
+        host.setInputSuspended(session.isReconnecting)
         let changed = host.show(terminal)
         // 포커스는 실제 화면에 있는 포커스 패널에서만
         if isFocused && changed && host.window != nil && shown {
-            session.focusTerminal()
+            session.focusTerminal(ifCurrent: focusIsCurrent)
         }
     }
 }
@@ -186,6 +204,7 @@ final class TerminalHostView: NSView {
     private var swapGeneration = 0
     private var resizeDeferred = false
     private var liveResize = false
+    private var inputSuspended = false
     private let preparePresentation: (GhosttyTerminalView, @escaping () -> Void) -> Void
 
     override var isFlipped: Bool { true }
@@ -202,6 +221,21 @@ final class TerminalHostView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("not supported") }
+
+    override var acceptsFirstResponder: Bool { inputSuspended }
+
+    func setInputSuspended(_ suspended: Bool) {
+        guard suspended != inputSuspended else { return }
+        inputSuspended = suspended
+        if suspended, let window, window.firstResponder === terminal {
+            window.makeFirstResponder(self)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // The legacy renderer has no stage to shield the frozen view.
+        if !inputSuspended { super.keyDown(with: event) }
+    }
 
     func setResizeDeferred(_ deferred: Bool) {
         guard resizeDeferred != deferred else { return }
@@ -231,6 +265,37 @@ final class TerminalHostView: NSView {
     /// 무대(세션 패널)를 둔다. 표면 바꿔 끼우기·크기 주기는 무대가 안에서 하고, 여기서는 무대의 크기만 준다
     /// (사이드바가 접히는 동안 미루는 것은 터미널과 같다).
     private(set) weak var stage: NSView?
+    private weak var director: SessionStageDirector?
+    private var tabShown = false
+    private weak var observedWindow: NSWindow?
+    private var visibilityObserver: NSObjectProtocol?
+
+    func present(_ director: SessionStageDirector, shown: Bool) {
+        self.director = director
+        tabShown = shown
+        updateStageVisibility()
+    }
+
+    private func updateStageVisibility() {
+        guard let director, director.stage.superview === self else { return }
+        if observedWindow !== window {
+            if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver) }
+            observedWindow = window
+            visibilityObserver = window.map { window in
+                NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
+                                                       object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.updateStageVisibility() }
+                }
+            }
+        }
+        let visible = tabShown && window?.occlusionState.contains(.visible) == true
+        director.setPresented(visible)
+        if visible { director.begin() }
+    }
+
+    deinit {
+        if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver) }
+    }
 
     @discardableResult
     func showStage(_ next: NSView) -> Bool {
@@ -343,11 +408,13 @@ final class TerminalHostView: NSView {
         guard let terminal, terminal.superview === self else { return super.hitTest(point) }
         let local = convert(point, from: superview)
         guard bounds.contains(local) else { return nil }
+        if inputSuspended { return self }
         return terminal.hitTest(local) ?? terminal
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateStageVisibility()
         attachIfNeeded()
     }
 

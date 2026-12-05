@@ -5,8 +5,9 @@ class WorkspaceStorage: ObservableObject {
     static let shared = WorkspaceStorage()
 
     private let fileManager = FileManager.default
-    private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    private let windowWriter = DispatchQueue(label: "SpaceManager.WindowStateWriter")
+    private var pendingSelectionSave: DispatchWorkItem?
 
     /// 레거시 마이그레이션 입력 전용 (읽기 전용) — 워크스페이스의 실소유는 창별 WindowState.
     @Published var workspaces: [Workspace] = []
@@ -35,10 +36,6 @@ class WorkspaceStorage: ObservableObject {
     }
 
     private init() {
-        encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-
         decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
@@ -96,9 +93,33 @@ class WorkspaceStorage: ObservableObject {
     }
 
     func saveWindowStates() {
+        pendingSelectionSave?.cancel()
+        pendingSelectionSave = nil
+        let snapshot = windowStates
+        let file = windowStatesFile
+        windowWriter.sync { Self.writeWindowStates(snapshot, to: file) }
+    }
+
+    private func scheduleSelectionSave() {
+        pendingSelectionSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingSelectionSave = nil
+            let snapshot = self.windowStates
+            let file = self.windowStatesFile
+            self.windowWriter.async { Self.writeWindowStates(snapshot, to: file) }
+        }
+        pendingSelectionSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+    }
+
+    private static func writeWindowStates(_ snapshot: [WindowState], to file: URL) {
         do {
-            let data = try encoder.encode(windowStates)
-            try data.write(to: windowStatesFile, options: .atomic)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(snapshot)
+            try data.write(to: file, options: .atomic)
         } catch {
             print("Error saving window states: \(error)")
         }
@@ -162,13 +183,13 @@ class WorkspaceStorage: ObservableObject {
 
     var claimedCount: Int { claimedWindowStateIds.count }
 
-    func updateWindowState(_ state: WindowState) {
+    func updateWindowState(_ state: WindowState, deferSelectionSave: Bool = false) {
         if let index = windowStates.firstIndex(where: { $0.id == state.id }) {
             windowStates[index] = state
         } else {
             windowStates.append(state)
         }
-        saveWindowStates()
+        if deferSelectionSave { scheduleSelectionSave() } else { saveWindowStates() }
     }
 
     func removeWindowState(id: UUID) {

@@ -131,7 +131,10 @@ private struct TabSurfaceContent: View {
             }
         }
         .animation(switchAnimation, value: appState.selectedWorkspace?.id)
-        .onChange(of: appState.selectedWorkspace?.id) { _, _ in lastWorkspaceIndex = workspaceIndex }
+        .onChange(of: appState.selectedWorkspace?.id) { _, _ in
+            lastWorkspaceIndex = workspaceIndex
+            if let layout = layoutTab?.0 { appState.settleLayoutOverrides(layout) }
+        }
         .onAppear {
             directory.start(owner: appState.windowStateId)
             layouts.start(owner: appState.windowStateId)
@@ -351,7 +354,6 @@ struct TabStripBar: View {
             items: items,
             onSelect: { id in
                 if id == "pending-tab" { return }
-                appState.cancelLayoutSplit()
                 appState.selectLayoutTab(id, in: layout)
             },
             onClose: { appState.closeLayoutTab($0, in: layout) },

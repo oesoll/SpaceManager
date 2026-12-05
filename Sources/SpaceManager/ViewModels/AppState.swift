@@ -107,7 +107,7 @@ class AppState: ObservableObject {
         }
     }
 
-    func persistWindowState() {
+    func persistWindowState(deferSelectionSave: Bool = false) {
         WorkspaceStorage.shared.updateWindowState(WindowState(
             id: windowStateId,
             selectedWorkspaceId: selectedWorkspace?.id,
@@ -116,7 +116,7 @@ class AppState: ObservableObject {
             frame: restoredWindowFrame,
             isZoomed: restoredWindowIsZoomed,
             isFullscreen: restoredWindowIsFullscreen
-        ))
+        ), deferSelectionSave: deferSelectionSave)
     }
 
     /// 이동/리사이즈 알림에서 호출된다. 확대·전체화면 중에는 일반 프레임을 덮지 않는다.
@@ -151,7 +151,8 @@ class AppState: ObservableObject {
         if let layoutName, !layoutName.isEmpty { workspace.layoutName = layoutName }
         if let error = workspace.executionLocationError(host: workspace.remoteHost) { return error }
         workspaces.append(workspace)
-        if select { selectWorkspace(workspace) } else { persistWindowState() }
+        if select { selectWorkspace(workspace) }
+        persistWindowState()
         return nil
     }
 
@@ -247,15 +248,14 @@ class AppState: ObservableObject {
         target.workspaces.append(workspace)
         if target.selectedWorkspace == nil {
             target.selectWorkspace(workspace)
-        } else {
-            target.persistWindowState()
         }
+        target.persistWindowState()
     }
 
     func selectWorkspace(_ workspace: Workspace, caller: String = #fileID, line: Int = #line) {
         selectedWorkspace = workspace
         selectedProject = Project(path: workspace.rootPath, name: workspace.name)
-        persistWindowState()
+        persistWindowState(deferSelectionSave: true)
     }
 
     // MARK: - Project Management

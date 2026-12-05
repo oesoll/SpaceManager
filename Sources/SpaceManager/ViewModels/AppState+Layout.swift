@@ -23,9 +23,16 @@ final class LayoutInteraction: ObservableObject {
     @Published var pendingTab: String?
     var pendingContext: AgentPickerContext?
     /// 방금 누른 패널. 명령이 파일에 닿기 전까지 이것을 포커스로 그린다.
-    @Published var focusOverride: (key: String, pane: String)?
+    @Published var focusOverrides: [String: String] = [:]
     /// 방금 고른 탭. 마찬가지로 파일이 따라잡을 때까지.
-    @Published var activeTabOverride: (key: String, tab: String)?
+    @Published var activeTabOverrides: [String: String] = [:]
+    /// An earlier watch frame can match a rapid A→B→A before the final A was written.
+    struct SelectionWrite {
+        let queue: DispatchQueue
+        let token: UUID
+        var version: Int?
+    }
+    var selectionWrites: [String: SelectionWrite] = [:]
     /// 명령을 보낸 뒤 그 결과(version)가 오기 전까지 이 탭을 이 모양으로 그린다(끌기를 놓은 직후 등).
     @Published var rootOverride: (key: String, tab: String, root: LayoutNode, until: Int)?
 
@@ -184,19 +191,26 @@ extension AppState {
     func settleLayoutOverrides(_ layout: WorkspaceLayout) {
         let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
         if layoutInteraction.layoutCreation[key] != nil { layoutInteraction.layoutCreation[key] = nil }
-        if let held = layoutInteraction.focusOverride, held.key == key, layout.tab(containing: held.pane)?.focus == held.pane {
-            layoutInteraction.focusOverride = nil
+        if let write = layoutInteraction.selectionWrites[key] {
+            guard let version = write.version, layout.version >= version else { return }
+            layoutInteraction.selectionWrites[key] = nil
+            clearSelectionOverrides(for: key)
+            return
         }
-        if let held = layoutInteraction.activeTabOverride, held.key == key, layout.activeTab == held.tab {
-            layoutInteraction.activeTabOverride = nil
+        if let pane = layoutInteraction.focusOverrides[key], layout.tab(containing: pane)?.focus == pane {
+            layoutInteraction.focusOverrides[key] = nil
+        }
+        if let tab = layoutInteraction.activeTabOverrides[key], layout.activeTab == tab {
+            layoutInteraction.activeTabOverrides[key] = nil
         }
     }
 
     /// 배치 명령 하나. 워크스페이스는 언제나 `--ws WS@HOST`로 못 박는다(원격이면 세션 층이 ssh로 간다).
     func runLayoutCommand(_ arguments: [String], layout: WorkspaceLayout,
+                          on queue: DispatchQueue = .global(qos: .userInitiated),
                           completion: ((Result<Data, SessionLayer.Failure>) -> Void)? = nil) {
         let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
-        SessionLayer.run(arguments + ["--ws", key, "--json"]) { result in
+        SessionLayer.run(arguments + ["--ws", key, "--json"], on: queue) { result in
             if case .failure(let failure) = result {
                 NSLog("sm-session %@ failed: %@", arguments.joined(separator: " "), failure.message)
             }
@@ -207,28 +221,74 @@ extension AppState {
 
     // MARK: - 화면에서 바꾸기
 
-    func focusLayoutPane(_ pane: String, in layout: WorkspaceLayout) {
-        let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
-        layoutInteraction.focusOverride = (key, pane)
-        if let tab = layout.tab(containing: pane), tab.id != displayedTab(of: layout)?.id {
-            layoutInteraction.activeTabOverride = (key, tab.id)
+    private func clearSelectionOverrides(for key: String) {
+        if layoutInteraction.focusOverrides[key] != nil { layoutInteraction.focusOverrides[key] = nil }
+        if layoutInteraction.activeTabOverrides[key] != nil { layoutInteraction.activeTabOverrides[key] = nil }
+    }
+
+    private func writeLayoutSelection(_ arguments: [String], in layout: WorkspaceLayout, key: String) {
+        // A pane focus can also select a tab. Put both writes on the same lane.
+        let queue = layoutInteraction.selectionWrites[key]?.queue
+            ?? DispatchQueue(label: "SpaceManager.LayoutSelection", qos: .userInitiated)
+        let token = UUID()
+        layoutInteraction.selectionWrites[key] = .init(queue: queue, token: token)
+        runLayoutCommand(arguments, layout: layout, on: queue) { [weak self] result in
+            guard let self, self.layoutInteraction.selectionWrites[key]?.token == token else { return }
+            switch result {
+            case .success(let data):
+                struct Receipt: Decodable { let version: Int }
+                if let receipt = try? JSONDecoder().decode(Receipt.self, from: data) {
+                    self.layoutInteraction.selectionWrites[key]?.version = receipt.version
+                } else {
+                    // Older session CLIs have no version receipt; use matching watch state.
+                    self.layoutInteraction.selectionWrites[key] = nil
+                }
+                if let current = LayoutDirectory.shared.layouts[key] { self.settleLayoutOverrides(current) }
+            case .failure:
+                // Keep the local selection usable when the session host is unreachable.
+                self.layoutInteraction.selectionWrites[key] = nil
+            }
         }
-        runLayoutCommand(["focus", pane], layout: layout)
+    }
+
+    func focusLayoutPane(_ pane: String, in layout: WorkspaceLayout) {
+        guard let tab = layout.tab(containing: pane) else { return }
+        let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+        layoutInteraction.focusOverrides[key] = pane
+        layoutInteraction.activeTabOverrides[key] = tab.id
+        writeLayoutSelection(["focus", pane], in: layout, key: key)
     }
 
     func selectLayoutTab(_ tab: String, in layout: WorkspaceLayout) {
-        layoutInteraction.activeTabOverride = (LayoutDirectory.key(workspace: layout.workspace, host: layout.host), tab)
-        runLayoutCommand(["tab", "select", tab], layout: layout)
+        cancelLayoutSplit()
+        let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+        layoutInteraction.activeTabOverrides[key] = tab
+        writeLayoutSelection(["tab", "select", tab], in: layout, key: key)
     }
 
     /// 화면에 그릴 탭: 방금 고른 탭이 파일보다 앞선다.
     func displayedTab(of layout: WorkspaceLayout) -> WorkspaceLayout.Tab? {
-        if let held = layoutInteraction.activeTabOverride,
-           held.key == LayoutDirectory.key(workspace: layout.workspace, host: layout.host),
-           let tab = layout.tabs.first(where: { $0.id == held.tab }) {
+        let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+        if let held = layoutInteraction.activeTabOverrides[key],
+           let tab = layout.tabs.first(where: { $0.id == held }) {
             return tab
         }
         return layout.currentTab
+    }
+
+    func mayFocusLayoutTab(_ tab: String, workspaceID: UUID, layoutKey: String, pane: String? = nil) -> Bool {
+        guard !showQuickSwitcher, let workspace = selectedWorkspace, workspace.id == workspaceID,
+              self.layoutKey(for: workspace) == layoutKey,
+              layoutInteraction.pendingTab != layoutKey,
+              let layout = LayoutDirectory.shared.layouts[layoutKey],
+              let displayed = displayedTab(of: layout), displayed.id == tab else { return false }
+        guard let pane else { return true }
+        if let pending = layoutInteraction.pending, pending.workspaceKey == layoutKey, pending.tabID == tab { return false }
+        if let zoom = displayed.zoom, zoom != pane { return false }
+        if let held = layoutInteraction.focusOverrides[layoutKey], displayed.root.paneIDs.contains(held) {
+            return held == pane
+        }
+        return displayed.focus == pane || (displayed.focus == nil && displayed.root.paneIDs == [pane])
     }
 
     func zoomLayoutPane(_ pane: String, in layout: WorkspaceLayout) {
@@ -296,7 +356,7 @@ extension AppState {
     /// ⌘D: 포커스된 패널 옆에 자리를 만들고 상자를 띄운다. 고르기 전에는 데이터에 쓰지 않는다.
     func beginLayoutSplit(_ axis: PaneAxis, in layout: WorkspaceLayout) {
         guard let workspace = selectedWorkspace, let tab = displayedTab(of: layout) else { return }
-        let target = layoutInteraction.focusOverride.flatMap { tab.root.paneIDs.contains($0.pane) ? $0.pane : nil }
+        let target = layoutInteraction.focusOverrides[layoutKey(for: workspace)].flatMap { tab.root.paneIDs.contains($0) ? $0 : nil }
             ?? tab.focus ?? tab.root.paneIDs.first
         guard let target else { return }
         let context = AgentPickerContext(claudeModels: AgentModelCatalog.claudeFallback(), codexModels: AgentModelCatalog.codex())
@@ -317,8 +377,8 @@ extension AppState {
     }
 
     func cancelLayoutSplit() {
-        layoutInteraction.pending = nil
-        layoutInteraction.pendingTab = nil
+        if layoutInteraction.pending != nil { layoutInteraction.pending = nil }
+        if layoutInteraction.pendingTab != nil { layoutInteraction.pendingTab = nil }
         layoutInteraction.pendingContext = nil
     }
 
@@ -371,7 +431,7 @@ extension AppState {
         case .success(let data):
             struct Reply: Decodable { let tab: String }
             if let reply = try? JSONDecoder().decode(Reply.self, from: data) {
-                layoutInteraction.activeTabOverride = (LayoutDirectory.key(workspace: layout.workspace, host: layout.host), reply.tab)
+                layoutInteraction.activeTabOverrides[LayoutDirectory.key(workspace: layout.workspace, host: layout.host)] = reply.tab
             }
             cancelLayoutSplit()
         case .failure(let failure):
@@ -477,7 +537,7 @@ extension AppState {
             // 새 패널에 포커스를 둔다.
             if let reply = try? JSONDecoder().decode(SplitReply.self, from: data),
                let key = layoutInteraction.pending?.workspaceKey {
-                layoutInteraction.focusOverride = (key, reply.pane)
+                layoutInteraction.focusOverrides[key] = reply.pane
             }
             layoutInteraction.pending = nil
             layoutInteraction.pendingContext = nil
@@ -499,6 +559,9 @@ extension AppState {
         guard let workspace = selectedWorkspace,
               let layout = layout(for: workspace, directory: directory), let tab = displayedTab(of: layout) else { return [] }
         let prefix = LayoutDirectory.key(workspace: layout.workspace, host: layout.host) + "/"
+        if layoutInteraction.pendingTab == layoutKey(for: workspace) { return [] }
+        if let zoom = tab.zoom, tab.root.paneIDs.contains(zoom),
+           layoutInteraction.pending?.tabID != tab.id { return [prefix + zoom] }
         return Set(tab.root.paneIDs.map { prefix + $0 })
     }
 

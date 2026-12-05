@@ -72,7 +72,9 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     /// 내려 둔(무대가 쉬는) 세션 패널을 다시 붙인다. 보이는 패널에만 부른다.
     func resumeIfParked() {
         guard let stageDirectorStorage, !stageIsActive else { return }
-        MainActor.assumeIsolated { stageDirectorStorage.begin() }
+        MainActor.assumeIsolated {
+            if stageDirectorStorage.stage.window != nil { stageDirectorStorage.begin() }
+        }
     }
 
     /// 세션 층에 보는 창으로 잡혀 있는가(attach 표면이 있거나, 무대가 상태를 듣고 있다).
@@ -123,7 +125,8 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         let launch = Self.ghosttyLaunch(
             arguments: launchArguments(startDirectory: startDir, noScreen: noScreen),
             environment: launchEnvironment(),
-            workingDirectory: startDir)
+            workingDirectory: startDir,
+            shell: noScreen ? "/bin/sh" : ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
         let hint = sizeHint.flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil }
         let view = GhosttyTerminalView(launch: launch, theme: palette.ghosttyTheme, startWhenSized: true, initialSize: hint)
         view.translatesAutoresizingMaskIntoConstraints = false
@@ -133,12 +136,11 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             self.surfaceExited(view, code: code, connectedFor: Date().timeIntervalSince(launchedAt))
         }
         view.onNotification = { [weak self] title, body in self?.postTerminalNotice(title: title, body: body) }
-        if view.failedToStart {
-            startError = "터미널을 시작하지 못했습니다 (libghostty 표면 생성 실패)"
-            isRunning = false
-        } else {
-            startError = nil
-            isRunning = true
+        // The stage and reconnect timer own publication of candidates. A hidden
+        // replacement failing to start must not replace the frozen pane with an error.
+        if stageDirectorStorage == nil, !isReconnecting {
+            startError = view.failedToStart ? "터미널을 시작하지 못했습니다 (libghostty 표면 생성 실패)" : nil
+            isRunning = !view.failedToStart
         }
         return view
     }
@@ -154,7 +156,9 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     static func launchArguments(attachment: TerminalAttachment, remoteHost: String?, workingDirectory: String,
                                 exitStatusPath: String? = nil, noScreen: Bool = false) -> [String] {
         if let command = attachment.command(recordingExitTo: exitStatusPath, noScreen: noScreen) {
-            return ["-lc", command]
+            // Staged attach is an absolute exec, with the user's PATH already
+            // supplied. Reading a login profile in every pane adds no setup it needs.
+            return [noScreen ? "-c" : "-lc", command]
         }
         if let remoteHost, !remoteHost.trimmingCharacters(in: .whitespaces).isEmpty {
             // 원격 디렉토리는 원래 경로에서 계산한다 — 로컬에 없어도 원격엔 있다.
@@ -196,7 +200,12 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 
     /// 죽은 탭 재시작 (프로세스 종료·시작 실패 후 재시도)
     func restartIfDead() {
-        guard started, terminalView?.isProcessRunning != true, pendingView == nil else { return }
+        if let stageDirectorStorage {
+            MainActor.assumeIsolated { stageDirectorStorage.reconnectNow() }
+            return
+        }
+        guard started, pendingView == nil else { return }
+        if let view = terminalView, view.isProcessRunning, !view.processHasExited { return }
         cancelReconnectTimer()
         startError = nil
         let view = makeTerminal(sizeHint: terminalView?.frame.size)
@@ -210,14 +219,20 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         pendingView = view
         pendingTimer?.invalidate()
         pendingTimer = Timer.scheduledTimer(withTimeInterval: Self.connectedAfter, repeats: false) { [weak self, weak view] _ in
-            guard let self, let view, self.pendingView === view, view.isProcessRunning else { return }
+            guard let self, let view, self.pendingView === view else { return }
+            if !view.isProcessRunning || view.processHasExited {
+                self.surfaceExited(view, code: 255, connectedFor: 0)
+                return
+            }
+            self.pendingTimer = nil
             self.pendingView = nil
             self.replaceTerminal(with: view)
+            self.isRunning = true
             self.connectionResumed()
         }
     }
 
-    /// 재연결한 표면이 이만큼 버티면 붙은 것으로 본다.
+    /// The legacy renderer hands off to a surviving candidate after this interval.
     static let connectedAfter: TimeInterval = 1.5
 
     private func replaceTerminal(with view: GhosttyTerminalView) {
@@ -248,15 +263,17 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             MainActor.assumeIsolated { stageDirectorStorage.surfaceExited(view) }
             return
         }
+        guard view === pendingView || view === terminalView else { return }
         let code = recordedExit(or: reported)
         if view === pendingView {
             pendingTimer?.invalidate()
+            pendingTimer = nil
             pendingView = nil
             view.terminate()
             handleExit(exitCode: code == 0 ? 255 : code, connectedFor: connectedFor)
             return
         }
-        guard view === terminalView else { return }
+        guard !isReconnecting else { return }
         isRunning = false
         handleExit(exitCode: code, connectedFor: connectedFor)
     }
@@ -289,9 +306,13 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     private func observeWake() {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            if let self, let director = self.stageDirectorStorage, self.stageIsActive {
-                MainActor.assumeIsolated { director.reconnectNow() }
+            if let self, let director = self.stageDirectorStorage {
+                MainActor.assumeIsolated { director.systemDidWake() }
                 return
+            }
+            if let self, self.attachesAgent, !self.isReconnecting,
+               let view = self.terminalView, view.processHasExited {
+                self.surfaceExited(view, code: 255, connectedFor: 0)
             }
             guard let self, self.isReconnecting, self.pendingView == nil else { return }
             self.reconnectAttempt = 0
@@ -365,7 +386,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         isReconnecting = false
     }
 
-    var acceptsInput: Bool { !isReconnecting }
+    var acceptsInput: Bool { !isReconnecting && terminalView?.processHasExited != true }
 
     private func cancelReconnectTimer() {
         reconnectTimer?.invalidate()
@@ -374,7 +395,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 
     /// 죽은 연결을 복구한다. 살아 있는 세션은 건드리지 않는다.
     func reconnectIfNeeded() {
-        if let stageDirectorStorage, stageIsActive {
+        if let stageDirectorStorage {
             MainActor.assumeIsolated { stageDirectorStorage.reconnectNow() }
             return
         }
@@ -387,18 +408,19 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         return "shell@\(host)"
     }
 
-    func focusTerminal() {
+    func focusTerminal(ifCurrent: @escaping () -> Bool = { true }) {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, ifCurrent() else { return }
             if let director = self.stageDirectorStorage {
                 // 포커스가 왔다 = 보이는 패널이다. 내려 둔 채였으면 다시 붙인다(키는 무대가 붙잡았다가 넘긴다).
                 MainActor.assumeIsolated {
+                    guard director.isPresented, director.stage.window != nil else { return }
                     if !director.isActive { director.begin() }
                     director.stage.focus()
                 }
                 return
             }
-            self.terminalView?.focusTerminal()
+            if self.acceptsInput { self.terminalView?.focusTerminal() }
         }
     }
 

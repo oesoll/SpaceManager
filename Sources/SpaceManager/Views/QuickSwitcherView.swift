@@ -136,7 +136,6 @@ struct QuickSwitcherOverlay: View {
         case .workspace(let workspace):
             appState.selectWorkspace(workspace)
         case .tab(let tab, let layout, _):
-            appState.cancelLayoutSplit()
             appState.selectLayoutTab(tab.id, in: layout)
         case .command(_, _, _, let run):
             run()

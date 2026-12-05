@@ -21,7 +21,11 @@ enum UserShellEnvironment {
         let marker = "__SM_PATH__"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shell)
-        process.arguments = ["-ilc", "printf '\\n\(marker)%s\\n' \"$PATH\""]
+        // A CLI-launched sm can inherit a controlling terminal. Foundation gives
+        // this child its own process group: interactive zsh otherwise stops
+        // itself (SIGTTIN), waiting for a foreground it will never be given.
+        let noJobControl = process.executableURL?.lastPathComponent == "zsh" ? ["+m"] : []
+        process.arguments = noJobControl + ["-ilc", "printf '\\n\(marker)%s\\n' \"$PATH\""]
         // 앱이 물려받은 것(에이전트 세션 변수 등) 없이, 사람이 새 터미널을 연 것처럼.
         var env = ["HOME": NSHomeDirectory(), "TERM": "dumb", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
         for key in ["USER", "LOGNAME", "SHELL", "TMPDIR", "LANG"] {

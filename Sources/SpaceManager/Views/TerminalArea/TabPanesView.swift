@@ -434,8 +434,8 @@ struct LayoutTabView: View {
 
     private var focused: String? {
         if let pending { return pending.paneID }
-        if let override = interaction.focusOverride, override.key == workspaceKey, tab.root.paneIDs.contains(override.pane) {
-            return override.pane
+        if let override = interaction.focusOverrides[workspaceKey], tab.root.paneIDs.contains(override) {
+            return override
         }
         return tab.focus
     }
@@ -507,7 +507,12 @@ struct LayoutTabView: View {
 
     private func focusKeyboard() {
         guard let focused, pending == nil, layout.panes[focused] != nil || tab.root.paneIDs.contains(focused) else { return }
-        appState.layoutTerminals.session(for: focused, in: layout, workspace: workspace).focusTerminal()
+        appState.layoutTerminals.session(for: focused, in: layout, workspace: workspace)
+            .focusTerminal { mayFocus(focused) }
+    }
+
+    private func mayFocus(_ pane: String? = nil) -> Bool {
+        isShown && appState.mayFocusLayoutTab(tab.id, workspaceID: workspace.id, layoutKey: workspaceKey, pane: pane)
     }
 
     @ViewBuilder
@@ -521,7 +526,7 @@ struct LayoutTabView: View {
                      badge: badge(for: id, session: session),
                      isFocused: isShown && multiple && focused == id,
                      isZoomed: zoomed,
-                     onFocus: { if isShown && focused != id { appState.focusLayoutPane(id, in: layout) } },
+                     onFocus: { if mayFocus() && focused != id { appState.focusLayoutPane(id, in: layout) } },
                      onClose: multiple ? { appState.closeLayoutPane(id, in: layout) } : nil,
                      onZoom: { appState.zoomLayoutPane(id, in: layout) },
                      showsLegend: multiple,
@@ -530,15 +535,16 @@ struct LayoutTabView: View {
                      onMoveToFine: agent(for: id) != nil && !isInTmux(id)
                         ? { appState.moveLayoutPaneToFine(id, in: layout) } : nil,
                      onHoverFocus: isShown && multiple && pending == nil && drag == nil && swap == nil ? {
-                         guard focused != id else { return }
+                         guard mayFocus(), focused != id else { return }
                          appState.focusLayoutPane(id, in: layout)
-                         session.focusTerminal()
+                         session.focusTerminal { mayFocus(id) }
                      } : nil,
                      cuts: cuts,
                      drag: isShown && multiple && zoomed == false && pending == nil ? swapHandlers(for: id, frames: frames, origin: origin) : nil,
                      isLifted: swap?.pane == id,
                      isDropTarget: swap?.target == id && swap?.side == nil)
                 .environment(\.paneFocused, isShown && (!multiple || focused == id))
+                .environment(\.paneFocusIsCurrent, { mayFocus(id) })
         }
     }
 
@@ -551,7 +557,7 @@ struct LayoutTabView: View {
             if swap == nil {
                 // 들리는 순간: 터미널은 크기를 그대로 둔다(놓은 뒤 한 번만 새 크기를 받는다).
                 if isShown { swapTransition = terminalLayout.begin() }
-                if focused != id { appState.focusLayoutPane(id, in: layout) }
+                if mayFocus(), focused != id { appState.focusLayoutPane(id, in: layout) }
             }
             let hit = frames.first { $0.key != id && $0.value.contains(location) }
             swap = (id, translation, hit?.key, hit.flatMap { PaneSide.at(location, in: $0.value) })

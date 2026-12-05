@@ -29,6 +29,10 @@ final class SessionStageDirector {
 
     private(set) var state: String?
     private(set) var isActive = false
+    private let launchID = UUID()
+    private enum ColdLaunch { case waiting, starting, finished }
+    private var coldLaunch = ColdLaunch.finished
+    private(set) var isPresented = true
     private var watcher: Process?
     /// 기기 하나의 상태 스트림을 나눠 쓰는 구독(SessionStateHub). 옛 세션 층이면 nil이고 패널이 따로 듣는다.
     private var subscription: UUID?
@@ -36,6 +40,11 @@ final class SessionStageDirector {
     private var watchRestart: DispatchWorkItem?
     private var reconnect: DispatchWorkItem?
     private var reconnectAttempt = 0
+    private var isRecovering = false
+    private var recoveryPresentation: Timer?
+    private var screenRequest: UUID?
+    private var screenReader: Process?
+    private var watchGeneration = UUID()
     /// 일부러 내린 attach(멈춤·가려짐) — 그 끝남은 끊김이 아니다.
     /// 일부러 끝낸 표면. 약한 참조다 — 주소(ObjectIdentifier)로 들고 있으면 끝남이 끝내 오지 않은 표면의 주소를
     /// 새 표면이 물려받아, 진짜 끊김이 '일부러 끝냄'으로 보여 다시 붙지 않았다(11/04 flat ops-lead, sm-ghostty 진단).
@@ -52,11 +61,15 @@ final class SessionStageDirector {
         stage.onKeyWhileResting = { [weak self] in self?.wakeByKey() }
         stage.onReveal = { [weak self] in
             guard let self else { return }
+            self.finishColdLaunch()
             self.reconnectAttempt = 0
             self.connectingLook?.cancel()
             self.connectingLook = nil
             self.stage.caption = nil
-            self.onReconnecting(false)
+            if self.isRecovering {
+                self.onLiveChange(self.stage.live)
+                self.finishRecovery()
+            }
         }
     }
 
@@ -64,10 +77,49 @@ final class SessionStageDirector {
 
     /// 패널이 보이기 시작했다(처음, 또는 가려졌다 다시). 상태를 받으면 무엇을 보일지 정한다.
     func begin() {
-        guard !isActive else { return }
+        guard !isActive, isPresented else { return }
         isActive = true
+        coldLaunch = .waiting
         state = nil
-        watch()
+        // The stage can now own focus/keys while state and the first frame are
+        // pending. Do not replace a parked frame.
+        if !stage.isCovered { stage.freeze(look: .clear) }
+        let generation = watchGeneration
+        Self.pathQueue.async { [weak self] in
+            _ = UserShellEnvironment.path // one login shell for the app, never wait for it on main
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isActive, self.watchGeneration == generation else { return }
+                self.watch()
+            }
+        }
+    }
+
+    private static let pathQueue = DispatchQueue(label: "sm.attach.environment", qos: .userInitiated)
+
+    func setPresented(_ shown: Bool) {
+        isPresented = shown
+        // Keep established sessions for fast switches, not unfinished starts.
+        if !shown, coldLaunch != .finished { park() }
+        stage.scene?.isShown = shown
+        stage.live?.isShown = shown
+    }
+
+    private func finishColdLaunch() {
+        guard coldLaunch != .finished else { return }
+        coldLaunch = .finished
+        VisiblePaneStarts.shared.finish(launchID)
+    }
+
+    /// State events still run in order. Before admission, the latest requested
+    /// action replaces the old one (e.g. ready overtook a pending snapshot).
+    private func admitColdLaunch(_ action: @escaping (SessionStageDirector) -> Void) -> Bool {
+        guard coldLaunch == .waiting else { return true }
+        VisiblePaneStarts.shared.enqueue(launchID, host: Self.split(target).host) { [weak self, launchID] in
+            guard let self else { VisiblePaneStarts.shared.finish(launchID); return }
+            self.coldLaunch = .starting
+            action(self)
+        }
+        return false
     }
 
     /// 오래 가려졌다: attach를 내리고 마지막 화면을 장면으로 남긴다(세션 층이 그 워크스페이스를 재울 수 있게).
@@ -75,11 +127,19 @@ final class SessionStageDirector {
     func park() {
         guard isActive else { return }
         isActive = false
+        let wasStarting = coldLaunch == .starting
+        finishColdLaunch()
         stopWatch()
-        cancelReconnect()
+        finishRecovery()
         cancelConnectingLook()
-        if let live = stage.live { endOnPurpose(live) }
+        if wasStarting, stage.isCovered {
+            // The initial surface may still have a deferred Ghostty launch and
+            // no PID to signal. Discard it rather than preserving it as a scene.
+            stage.cancelAttach()
+        } else if let live = stage.live { endOnPurpose(live) }
         stage.freeze(look: .clear)
+        stage.caption = nil
+        cancelScreenRead()
         onLiveChange(nil)
         state = nil
     }
@@ -87,9 +147,11 @@ final class SessionStageDirector {
     /// 패널을 닫았다.
     func end() {
         isActive = false
+        finishColdLaunch()
         stopWatch()
-        cancelReconnect()
+        finishRecovery()
         cancelConnectingLook()
+        cancelScreenRead()
         stage.clear()
         onLiveChange(nil)
         state = nil
@@ -99,52 +161,91 @@ final class SessionStageDirector {
 
     func apply(_ next: String) {
         guard isActive else { return }
-        reviveIfDead()
         let previous = state
         state = next
+        if next != previous { cancelScreenRead() }
+        // A deliberate stop wins over transport loss, including when there is no
+        // candidate yet. A repeated stopped row while waking by key is not a new stop.
+        if next == "gone" && previous == next { return }
+        if next == "gone" || (next == "stopped" && previous != nil && next != previous) {
+            rest(gone: next == "gone")
+            return
+        }
+        reviveIfDead()
+        if isRecovering {
+            // State heartbeats describe the agent, not the transport. They must
+            // neither bypass backoff nor restart a candidate's presentation timer.
+            return
+        }
         switch next {
         case "ready", "tmux":
             if stage.live == nil { open() }
-            if stage.isCovered { stage.revealWhenQuiet() }
+            else if stage.isCovered && previous != next { stage.revealWhenQuiet() }
         case "waking":
-            if stage.live == nil { open() }
             stage.caption = nil
             stage.setLook(.waking)
-        case "asleep", "stopped", "gone":
+            if stage.live == nil { open() }
+        case "asleep", "stopped":
             if previous == nil || stage.live == nil && !stage.isCovered {
                 // 처음 본다: 마지막 화면부터. 보는 것이 곧 깨우기다(세션 층은 attach가 열리면 깨운다).
                 showLastScreen { [weak self] in
-                    guard let self, self.isActive, next != "gone" else { return }
-                    self.open()
+                    guard let self else { return }
                     self.stage.setLook(.waking)
+                    self.open()
                 }
-            } else if let live = stage.live, !stage.isCovered || stage.look == .waking {
+            } else if next != previous, stage.live != nil, !stage.isCovered || stage.look == .waking {
                 // 보는 중에 누가 멈췄다(쿼타): 그 화면을 얼리고 키를 기다린다. 저절로 깨우지 않는다.
-                if stage.isCovered { stage.cancelAttach() } else { endOnPurpose(live); stage.freeze(look: .dimmed) }
-                onLiveChange(nil)
-                stage.caption = next == "gone" ? "세션이 없습니다" : "멈춤 · 아무 키나 누르면 이어서"
+                rest(gone: false)
             }
         default:
             break
         }
     }
 
+    private func rest(gone: Bool) {
+        finishRecovery()
+        cancelConnectingLook()
+        if let live = stage.live { endOnPurpose(live) }
+        if stage.isCovered && stage.scene != nil { stage.cancelAttach() }
+        else { stage.freeze(look: .dimmed) }
+        onLiveChange(nil)
+        stage.caption = gone ? "세션이 없습니다" : "멈춤 · 아무 키나 누르면 이어서"
+        if gone, !stage.hasFrame { showLastScreen { [weak self] in self?.finishColdLaunch() } }
+        else { finishColdLaunch() }
+    }
+
     /// 멈춘 세션의 막 아래에서 키를 눌렀다 — 깨운다(키는 무대가 붙잡았다가 걷힐 때 넘긴다).
     private func wakeByKey() {
         guard isActive, state != "gone" else { return }
         stage.caption = nil
-        if stage.live == nil { open() }
         stage.setLook(.waking)
+        if stage.live == nil { open() }
     }
 
     // MARK: attach 표면
 
     /// 새 attach를 장면 아래에 깐다. 세션이 쓸 수 있는 상태면 조용해지는 대로 걷는다.
     private func open() {
+        guard isActive, stage.live == nil else { return }
+        guard admitColdLaunch({ $0.open() }) else { return }
+        let firstReadyFrame = coldLaunch == .starting && !stage.hasFrame && (state == "ready" || state == "tmux")
         let view = makeSurface()
         stage.attach(view)
+        if view.failedToStart {
+            surfaceExited(view)
+            return
+        }
+        if isRecovering {
+            watchRecoveryPresentation(of: view)
+            return
+        }
         onLiveChange(view)
-        if state == "ready" || state == "tmux" { stage.revealWhenQuiet() }
+        if state == "ready" || state == "tmux" {
+            // No old screen to protect on a fresh, already-ready attach. Show the
+            // first nonempty frame; waking/reconnecting still requires quiet.
+            if firstReadyFrame { stage.revealWhenQuiet(after: 0) }
+            else { stage.revealWhenQuiet() }
+        }
         // 얼린 화면 아래에서 다시 붙는 중(가려졌다 다시 봄): 오래 걸리면 깨울 때와 같은 "연결 중" 모습.
         if stage.isCovered && stage.look == .clear { scheduleConnectingLook() }
     }
@@ -168,14 +269,21 @@ final class SessionStageDirector {
     func surfaceExited(_ view: GhosttyTerminalView) {
         if endedOnPurpose.contains(view) { endedOnPurpose.remove(view); return }
         guard isActive, view === stage.live else { return }
+        finishColdLaunch()
         // 밖에서 끊겼다(ssh — 맥이 잠들었거나 연결이 오래 조용했다, 강제 종료). 마지막 화면을 얼리고 깨울 때와
         // 같은 "연결 중" 모습으로 둔 채 다시 붙는다(SEOL 11/01). 세션 층의 attach는 세션이 멈추거나 잠들어도
         // 끝나지 않으므로, 끝났다면 다시 붙는 것이 맞다. 끊긴 동안은 세션 층에 물을 수 없어 이 상태는 앱이 정한다.
         stage.freeze(look: .waking)
-        stage.caption = "다시 연결하는 중"
+        stage.caption = nil // AgentTerminalView presents the transport status in both themes.
         onLiveChange(nil)
-        onReconnecting(true)
-        let delay = min(30, 3 * pow(2, Double(min(4, reconnectAttempt))))
+        recoveryPresentation?.invalidate()
+        recoveryPresentation = nil
+        cancelConnectingLook()
+        if !isRecovering {
+            isRecovering = true
+            onReconnecting(true)
+        }
+        let delay = ReconnectPolicy.delay(attempt: reconnectAttempt, connectedFor: 0)
         reconnectAttempt += 1
         scheduleReconnect(after: delay)
     }
@@ -184,21 +292,31 @@ final class SessionStageDirector {
     /// 적힌 채 남았다. 그러면 `stage.live`가 비지 않아 상태가 ready여도 다시 붙지 않고, 패널이 끊긴 채 멈췄다
     /// (11/04 flat ops-lead). 상태 줄(변할 때, 그리고 20초마다 오는 하트비트)마다 libghostty에 직접 묻는다.
     private func reviveIfDead() {
-        guard let live = stage.live, live.processHasExited else { return }
+        guard let live = stage.live, live.processHasExited || live.failedToStart else { return }
         endedOnPurpose.remove(live)
         surfaceExited(live)
     }
 
-    /// 재연결 배지를 눌렀다: 기다리지 않고 지금.
+    /// Retry only an actual transport failure; a dimmed stopped pane waits for a key.
     func reconnectNow() {
-        guard isActive, stage.live == nil else { return }
+        reviveIfDead()
+        guard isActive, isRecovering, stage.live == nil else { return }
         scheduleReconnect(after: 0)
+    }
+
+    func systemDidWake() {
+        guard isActive else { return }
+        reviveIfDead()
+        guard isRecovering, stage.live == nil, reconnect != nil else { return }
+        scheduleReconnect(after: TerminalSession.afterWake)
     }
 
     private func scheduleReconnect(after delay: TimeInterval) {
         cancelReconnect()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isActive, self.stage.live == nil else { return }
+            guard let self else { return }
+            self.reconnect = nil
+            guard self.isActive, self.isRecovering, self.stage.live == nil else { return }
             self.open()
         }
         reconnect = work
@@ -210,6 +328,52 @@ final class SessionStageDirector {
         reconnect = nil
     }
 
+    private func finishRecovery() {
+        cancelReconnect()
+        recoveryPresentation?.invalidate()
+        recoveryPresentation = nil
+        reconnectAttempt = 0
+        guard isRecovering else { return }
+        isRecovering = false
+        onReconnecting(false)
+    }
+
+    private func watchRecoveryPresentation(of view: GhosttyTerminalView) {
+        // Match the stage's original patience limit. An attached TUI may wait
+        // for input on a blank screen; rendered text is not a readiness protocol.
+        let started = ProcessInfo.processInfo.systemUptime
+        var firstOutput: Date?
+        var lastText: String?
+        var lastChange = Date()
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self, weak view] timer in
+            MainActor.assumeIsolated {
+                guard let self, let view, self.stage.live === view else { timer.invalidate(); return }
+                if view.processHasExited || view.failedToStart { self.surfaceExited(view); return }
+                guard self.state != "waking" else { return }
+                let now = Date()
+                let text = view.readText(lastLines: 400)
+                if text != lastText { lastText = text; lastChange = now }
+                let hasOutput = text?.isEmpty == false
+                if hasOutput, firstOutput == nil { firstOutput = now }
+                let settled = hasOutput && (now.timeIntervalSince(lastChange) >= 0.2 ||
+                    firstOutput.map { now.timeIntervalSince($0) >= 0.8 } == true)
+                let waitedForBlank = (self.state == "ready" || self.state == "tmux") &&
+                    ProcessInfo.processInfo.systemUptime - started >= 30
+                guard view.isProcessRunning, settled || waitedForBlank, !view.processHasExited else { return }
+                // Ghostty may focus the replacement to replay buffered keys.
+                // Do not steal focus back if the user has moved to another pane.
+                let window = self.stage.window
+                let previous = window?.firstResponder
+                self.stage.reveal()
+                if let previous, previous !== self.stage, window?.firstResponder === view {
+                    window?.makeFirstResponder(previous)
+                }
+            }
+        }
+        recoveryPresentation = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     private func endOnPurpose(_ view: GhosttyTerminalView) {
         endedOnPurpose.add(view)
         view.endProcess()
@@ -217,20 +381,56 @@ final class SessionStageDirector {
 
     // MARK: 마지막 화면
 
+    private func cancelScreenRead() {
+        screenRequest = nil
+        guard let process = screenReader else { return }
+        screenReader = nil
+        if process.isRunning {
+            // `sm-session screen NAME@HOST` may be waiting on its ssh child.
+            let pid = process.processIdentifier
+            if pid > 0, getpgid(pid) == pid { kill(-pid, SIGTERM) }
+            else { process.terminate() }
+        }
+    }
+
     /// 장면이 없으면 세션 층이 남긴 마지막 화면을 깐다(없으면 빈 바탕 위의 막). 그다음 `then`.
     private func showLastScreen(then: @escaping () -> Void) {
+        guard screenRequest == nil else { return }
+        guard admitColdLaunch({ $0.showLastScreen(then: then) }) else { return }
         guard !stage.hasFrame else {
             stage.freeze(look: .dimmed)
             then()
             return
         }
-        let executable = sessionLayer, target = target
-        DispatchQueue.global(qos: .userInitiated).async {
-            let data = Self.run(executable, ["screen", target])
+        let request = UUID()
+        screenRequest = request
+        let process = Process(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: sessionLayer)
+        process.arguments = ["screen", target]
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = UserShellEnvironment.path
+        process.environment = environment
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do { try process.run() }
+        catch {
+            screenRequest = nil
+            stage.freeze(look: .dimmed)
+            then()
+            return
+        }
+        screenReader = process
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.isActive else { return }
-                    if let data, !data.isEmpty, !self.stage.hasFrame {
+                    guard let self, self.isActive, self.screenRequest == request else { return }
+                    self.screenRequest = nil
+                    self.screenReader = nil
+                    guard self.stage.live == nil else { return }
+                    if process.terminationStatus == 0, !data.isEmpty, !self.stage.hasFrame {
                         self.stage.freeze(replaying: data, look: .dimmed)
                     } else {
                         self.stage.freeze(look: .dimmed)
@@ -248,8 +448,12 @@ final class SessionStageDirector {
         guard !watchesAlone else { return watchAlone() }
         let (name, host) = Self.split(target)
         let hub = SessionStateHub.shared(host: host, executable: sessionLayer)
-        subscription = hub.subscribe(name, onState: { [weak self] state in self?.apply(state) }, onUnsupported: { [weak self] in
-            guard let self else { return }
+        let generation = watchGeneration
+        subscription = hub.subscribe(name, onState: { [weak self] state in
+            guard let self, self.watchGeneration == generation else { return }
+            self.apply(state)
+        }, onUnsupported: { [weak self] in
+            guard let self, self.watchGeneration == generation else { return }
             self.subscription = nil
             self.watchesAlone = true
             if self.isActive { self.watchAlone() }
@@ -281,19 +485,25 @@ final class SessionStageDirector {
             for line in pending.lines(adding: chunk) {
                 guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                       let state = object["state"] as? String else { continue }
-                DispatchQueue.main.async { MainActor.assumeIsolated { heardAny = true; self?.apply(state) } }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.watcher === process else { return }
+                        heardAny = true
+                        self.apply(state)
+                    }
+                }
             }
         }
-        process.terminationHandler = { [weak self] _ in
+        process.terminationHandler = { [weak self] ended in
+            let status = ended.terminationStatus
             // ssh가 끊기는 등으로 스트림이 끝났다. 보이는 동안이면 다시 듣는다.
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.isActive, self.watcher === process else { return }
                     // 상태를 하나도 못 받았다: 이 기기의 세션 층이 상태 스트림을 모른다(옛 판). 예전처럼 바로 붙어 보인다.
-                    if !heardAny, self.state == nil {
-                        self.state = "ready"
-                        if self.stage.live == nil { self.open() }
-                        self.stage.reveal(animated: false)
+                    self.watcher = nil
+                    if !heardAny, status == 2, self.state == nil {
+                        self.apply("ready")
                         return
                     }
                     let work = DispatchWorkItem { [weak self] in
@@ -323,6 +533,7 @@ final class SessionStageDirector {
     }
 
     private func stopWatch() {
+        watchGeneration = UUID()
         if let subscription {
             let (name, host) = Self.split(target)
             SessionStateHub.shared(host: host, executable: sessionLayer).unsubscribe(name, subscription)
@@ -348,20 +559,8 @@ final class SessionStageDirector {
         }
     }
 
-    private nonisolated static func run(_ executable: String, _ arguments: [String]) -> Data? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = UserShellEnvironment.path
-        process.environment = environment
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return process.terminationStatus == 0 ? data : nil
+    deinit {
+        let id = launchID
+        DispatchQueue.main.async { VisiblePaneStarts.shared.finish(id) }
     }
 }

@@ -38,8 +38,8 @@ final class RevealTests: XCTestCase {
         appState = Self.window
         workspace = try XCTUnwrap(appState.workspaces.first { $0.rootPath == dir.path })
         if appState.selectedWorkspace?.id != workspace.id { appState.selectWorkspace(workspace) }
-        appState.layoutInteraction.focusOverride = nil
-        appState.layoutInteraction.activeTabOverride = nil
+        appState.layoutInteraction.focusOverrides.removeAll()
+        appState.layoutInteraction.activeTabOverrides.removeAll()
         key = LayoutDirectory.key(workspace: "flat", host: host)
         LayoutDirectory.shared.reloadLocal()
         let deadline = Date().addingTimeInterval(3)
@@ -62,8 +62,9 @@ final class RevealTests: XCTestCase {
         XCTAssertEqual(place.pane, "p-d")
         XCTAssertEqual(place.tab, "t-eng")
         XCTAssertEqual(appState.selectedWorkspace?.id, workspace.id)
-        XCTAssertEqual(appState.layoutInteraction.focusOverride?.pane, "p-d")
-        XCTAssertEqual(appState.layoutInteraction.activeTabOverride?.tab, "t-eng", "the pane's tab comes to the front")
+        XCTAssertEqual(appState.focusedLayoutPane, "p-d")
+        XCTAssertEqual(appState.selectedLayout.flatMap { appState.displayedTab(of: $0)?.id }, "t-eng",
+                       "the pane's tab comes to the front")
     }
 
     func testRevealPrefersThePaneTheSessionLayerNamed() throws {

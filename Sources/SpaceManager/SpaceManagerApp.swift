@@ -44,6 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         controlServer?.stop()
         WorkspaceWindowRegistry.shared.persistWindowPresentations()
+        // A selection may be pending even when its NSWindow is not attached.
+        WorkspaceStorage.shared.saveWindowStates()
         // 종료 시 AppState.deinit이 창 상태를 지우지 않도록 표시
         AppTermination.isTerminating = true
         return .terminateNow

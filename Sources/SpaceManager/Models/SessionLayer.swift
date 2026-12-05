@@ -12,8 +12,9 @@ enum SessionLayer {
     }
 
     /// 명령 하나를 뒤에서 돌리고 표준 출력을 돌려준다. 실패하면 표준 오류의 마지막 줄을 담는다.
-    static func run(_ arguments: [String], completion: @escaping (Result<Data, Failure>) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
+    static func run(_ arguments: [String], on queue: DispatchQueue = .global(qos: .userInitiated),
+                    completion: @escaping (Result<Data, Failure>) -> Void) {
+        queue.async {
             let result = runSync(arguments)
             DispatchQueue.main.async { completion(result) }
         }

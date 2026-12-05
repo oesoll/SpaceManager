@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import GhosttyTerminal
 @testable import SpaceManager
@@ -9,7 +10,21 @@ import XCTest
 /// 기다리며, attach가 밖에서 끊기면 마지막 화면을 둔 채 다시 붙는다.
 @MainActor
 final class SessionStageTests: XCTestCase {
+    // XCTest hosts can be on a different Space from the desktop. Exercise the
+    // presented pane independently of WindowServer's global occlusion decision.
+    private final class PresentedWindow: NSWindow {
+        override var occlusionState: NSWindow.OcclusionState { [.visible] }
+    }
+
     func testSleepingPaneWakesUnderItsLastScreenAndRevealsWhenReady() throws {
+        try exerciseWakeAndReconnect(blankReplacement: false)
+    }
+
+    func testBlankReplacementReceivesItsFirstKeyWithoutRenderingText() throws {
+        try exerciseWakeAndReconnect(blankReplacement: true)
+    }
+
+    private func exerciseWakeAndReconnect(blankReplacement: Bool) throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["SM_CAPTURE"] == "1", "set SM_CAPTURE=1")
         let realHome = URL(fileURLWithPath: String(cString: getpwuid(getuid())!.pointee.pw_dir))
         try XCTSkipIf(URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL == realHome.standardizedFileURL,
@@ -27,14 +42,31 @@ final class SessionStageTests: XCTestCase {
         case "$1" in
         state) (while read l; do case "$l" in +*) : > "$dir/kick" ;; esac; done) <&0 & last=""; while true; do s=$(cat "$dir/ctl" 2>/dev/null); if [ -e "$dir/kick" ]; then rm -f "$dir/kick"; last=""; fi; if [ "$s" != "$last" ]; then printf '{"name":"qa","state":"%s","at":0}\\n' "$s"; last=$s; fi; sleep 0.1; done ;;
         screen) cat "$dir/screen" ;;
-        attach) n=$(cat "$dir/count" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$dir/count"; echo "$@" > "$dir/args"; printf 'attached %s\\n' "$n"; exec cat ;;
+        attach) n=$(cat "$dir/count" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$dir/count"; echo "$@" > "$dir/args";
+          if [ "$n" -eq 3 ]; then
+            while [ ! -e "$dir/allow-repaint" ]; do sleep 0.05; done
+            if [ -e "$dir/blank-replacement" ]; then
+              stty raw -echo
+              : > "$dir/blank-listening"
+              dd bs=1 count=1 of="$dir/first-key" 2>/dev/null
+              printf 'first key processed\\r\\n'
+              exec cat
+            fi
+          fi
+          printf 'attached %s\\n' "$n"; exec cat ;;
         esac
         """)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/sm-session")
         try put("ctl", "asleep")
         try put("screen", "LAST SCREEN of qa\r\n")
+        if blankReplacement { try put("blank-replacement", "yes") }
         try? FileManager.default.removeItem(atPath: dir + "/count")
-        defer { for name in ["sm-session", "ctl", "screen", "count", "args"] { try? FileManager.default.removeItem(atPath: dir + "/" + name) } }
+        defer {
+            for name in ["sm-session", "ctl", "screen", "count", "args", "allow-repaint",
+                         "blank-replacement", "blank-listening", "first-key"] {
+                try? FileManager.default.removeItem(atPath: dir + "/" + name)
+            }
+        }
 
         func wait(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
             let deadline = Date().addingTimeInterval(timeout)
@@ -52,19 +84,36 @@ final class SessionStageTests: XCTestCase {
         let director = try XCTUnwrap(session.stageDirector)
         SessionStateHub.stopAll()   // 시험마다 가짜 세션 층이 바뀐다
         director.sessionLayer = dir + "/sm-session"
-        let window = NSWindow(contentRect: NSRect(x: 60, y: 60, width: 480, height: 160), styleMask: [.titled],
+        let window = PresentedWindow(contentRect: NSRect(x: 60, y: 60, width: 480, height: 160), styleMask: [.titled],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        let host = TerminalHostView(frame: NSRect(x: 0, y: 0, width: 480, height: 160))
-        window.contentView = host
+        window.title = "sm — reconnect QA"
+        if let theme = ProcessInfo.processInfo.environment["SM_RECONNECT_QA_THEME"] {
+            window.appearance = NSAppearance(named: theme == "light" ? .aqua : .darkAqua)
+            session.palette = theme == "light" ? .workspaceLight : .workspaceDark
+        }
+        window.contentView = NSHostingView(rootView: AgentTerminalView(session: session)
+            .environmentObject(TerminalLayoutTransition()))
+        window.level = .floating
         window.orderFrontRegardless()
-        host.showStage(director.stage)
-        director.stage.layoutSubtreeIfNeeded()
         defer { session.cleanup(force: true); window.close() }
         let stage = director.stage
+        func capture(_ name: String) throws {
+            guard !blankReplacement else { return }
+            guard let path = ProcessInfo.processInfo.environment["SM_RECONNECT_QA_DIR"] else { return }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            typealias CreateImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+            let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_NOW)
+            let createImage = unsafeBitCast(try XCTUnwrap(dlsym(handle, "CGWindowListCreateImage")), to: CreateImage.self)
+            let image = try XCTUnwrap(createImage(.null, 1 << 3, UInt32(window.windowNumber), 1)?.takeRetainedValue())
+            let png = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+            let folder = URL(fileURLWithPath: path)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try png.write(to: folder.appendingPathComponent(name + ".png"))
+        }
 
         // 1. 잠든 패널을 본다: 마지막 화면 + 막, 그 아래에서 깨우는 attach(--no-screen).
-        director.begin()
+        try XCTUnwrap(wait(5) { director.isActive } ? director : nil, "the presented SwiftUI host did not activate its stage")
         XCTAssertTrue(wait(5) { (stage.scene?.readText(lastLines: 5) ?? "").contains("LAST SCREEN") },
                       "the sleeping pane does not show its last screen")
         XCTAssertTrue(stage.isCovered)
@@ -89,28 +138,71 @@ final class SessionStageTests: XCTestCase {
         // 3. 보는 중에 멈춤: 얼리고 키를 기다린다(저절로 깨우지 않는다).
         try put("ctl", "stopped")
         XCTAssertTrue(wait(3) { stage.isCovered && stage.look == .dimmed }, "stopped while shown, but not frozen")
+        director.systemDidWake()
+        director.reconnectNow()
         RunLoop.main.run(until: Date().addingTimeInterval(1))
         XCTAssertEqual(get("count"), "1", "a deliberate stop must not wake by itself")
         XCTAssertNil(session.terminalView)
 
         // 4. 멈춘 막 아래에서 키 → 깨운다.
         stage.keyDown(with: key)
+        director.apply("stopped") // A duplicate heartbeat must not undo the explicit wake.
         XCTAssertTrue(wait(3) { get("count") == "2" }, "a key in the stopped pane did not wake it")
         XCTAssertEqual(stage.look, .waking)
         try put("ctl", "ready")
         XCTAssertTrue(wait(6) { !stage.isCovered })
 
         // 5. attach가 밖에서 끊김(ssh 등): 마지막 화면을 둔 채 다시 붙는다.
-        let pid = try XCTUnwrap(stage.live?.foregroundProcessIdentifier)
+        let old = try XCTUnwrap(stage.live)
+        XCTAssertTrue(window.makeFirstResponder(old))
+        try capture("01-before-disconnect")
+        let pid = try XCTUnwrap(old.foregroundProcessIdentifier)
         kill(pid, SIGKILL)
         XCTAssertTrue(wait(3) { session.isReconnecting }, "a cut attach did not start reconnecting")
-        // 끊긴 동안은 깨울 때와 같은 "연결 중" 모습(얼린 화면 + 막 + 빛 + 글).
+        // The stage retains the old frame; AgentTerminalView overlays the status.
         XCTAssertTrue(stage.isCovered)
         XCTAssertEqual(stage.look, .waking)
-        XCTAssertEqual(stage.caption, "다시 연결하는 중")
+        XCTAssertTrue(stage.scene === old)
+        XCTAssertTrue(window.firstResponder === stage)
+        XCTAssertFalse(session.acceptsInput)
+        director.apply("ready")
+        director.apply("ready")
+        XCTAssertNil(stage.live, "ready heartbeats must not bypass reconnect backoff")
+        director.systemDidWake()
+        director.reconnectNow()
+        director.reconnectNow()
         XCTAssertTrue(wait(8) { get("count") == "3" }, "it did not attach again")
-        XCTAssertTrue(wait(6) { !stage.isCovered && !session.isReconnecting })
+        let candidate = try XCTUnwrap(stage.live)
+        director.apply("ready")
+        director.systemDidWake()
+        director.reconnectNow()
+        XCTAssertTrue(stage.live === candidate, "retry and wake cannot replace an in-flight candidate")
+        XCTAssertTrue(stage.scene === old)
+        XCTAssertNil(session.terminalView, "the in-flight connection must not be published as live")
+        stage.keyDown(with: key)
+        XCTAssertEqual(stage.heldKeyCount, 1)
+        XCTAssertFalse((candidate.readText(lastLines: 5) ?? "").contains("z"))
+        try capture("02-reconnecting")
+        try put("allow-repaint", "yes")
+        if blankReplacement {
+            XCTAssertTrue(wait(3) { FileManager.default.fileExists(atPath: dir + "/blank-listening") })
+            XCTAssertTrue(stage.scene === old)
+            XCTAssertTrue((candidate.readText(lastLines: 5) ?? "").isEmpty)
+            XCTAssertEqual(get("first-key"), "", "the still-covered replacement must not receive the held key yet")
+        }
+        XCTAssertTrue(wait(blankReplacement ? 33 : 6) { !stage.isCovered && !session.isReconnecting },
+                      "a ready but blank replacement must not wait indefinitely for output")
+        XCTAssertTrue(session.terminalView === candidate)
+        XCTAssertTrue(window.firstResponder === candidate)
+        if blankReplacement {
+            XCTAssertTrue(wait(3) { get("first-key") == "z" })
+            XCTAssertTrue(wait(3) { (candidate.readText(lastLines: 5) ?? "").contains("first key processed") })
+        } else {
+            XCTAssertTrue(wait(3) { (candidate.readText(lastLines: 5) ?? "").contains("z") })
+        }
+        XCTAssertEqual(get("count"), "3")
         XCTAssertNil(stage.caption)
+        try capture("03-recovered")
 
         // 6. 오래 가려졌다(내림) 다시 봄: 얼린 화면 아래에서 다시 붙고, 빨리 붙으면 막 없이 그대로 걷힌다.
         director.park()

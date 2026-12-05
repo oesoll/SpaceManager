@@ -41,8 +41,8 @@ extension AppState {
     /// 배치 탭에서 지금 포커스된 패널(방금 누른 것이 파일보다 앞선다).
     var focusedLayoutPane: String? {
         guard let workspace = selectedWorkspace, let layout = selectedLayout, let tab = displayedTab(of: layout) else { return nil }
-        if let held = layoutInteraction.focusOverride, held.key == layoutKey(for: workspace),
-           tab.root.paneIDs.contains(held.pane) { return held.pane }
+        if let held = layoutInteraction.focusOverrides[layoutKey(for: workspace)],
+           tab.root.paneIDs.contains(held) { return held }
         return tab.focus ?? tab.root.paneIDs.first
     }
 
