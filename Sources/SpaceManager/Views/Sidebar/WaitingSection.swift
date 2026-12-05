@@ -134,7 +134,8 @@ private struct WaitingRow: View {
         let local = peers.localHostName
         return peers.agents.first { item.refers(to: $0, localHost: local) }
     }
-    private var name: String { item?.sender ?? agent?.name ?? "" }
+    /// 훅 알림의 제목은 하니스 이름("Claude Code")일 때가 있어, 가리키는 에이전트가 있으면 그 이름을 쓴다.
+    private var name: String { agent?.name ?? item?.sender ?? "" }
     private var host: String {
         if let item { return item.host == "local" ? peers.localHostName : item.host }
         return agent?.host ?? ""
@@ -182,18 +183,21 @@ private struct WaitingRow: View {
                         }
                     }
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        // 할 일이 길면 그것이 줄고, 기기 이름은 늘 다 보인다.
                         Text(tag)
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Color(Chrome.accent))
                             .lineLimit(1)
+                            .truncationMode(.tail)
                             .padding(.horizontal, 5)
                             .frame(height: 15)
                             .background(Capsule().fill(Color(Chrome.accent).opacity(0.13)))
-                            .layoutPriority(1)
                         Text(host)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(Color(Chrome.textTertiary))
                             .lineLimit(1)
+                            .fixedSize()
+                        Spacer(minLength: 0)
                     }
                     .padding(.leading, Sidebar.iconFrame + 6)
                     if !detail.isEmpty {
