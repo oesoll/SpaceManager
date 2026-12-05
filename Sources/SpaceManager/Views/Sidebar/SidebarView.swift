@@ -6,6 +6,8 @@ struct SidebarView: View {
     @EnvironmentObject var appState: AppState
     @Binding var isCompact: Bool
     @State private var isHoveringTheme = false
+    @ObservedObject private var peers = PeerDirectory.shared
+    @ObservedObject private var attention = AttentionStore.shared
 
     private var isDarkNow: Bool {
         switch appState.preferredAppearance {
@@ -58,7 +60,13 @@ struct SidebarView: View {
             .padding(.bottom, 8)
 
             ScrollView {
-                WorkspaceListView(isCompact: isCompact)
+                VStack(alignment: .leading, spacing: 0) {
+                    if !isCompact {
+                        let waiting = WaitingEntry.collect(notices: attention.ordered, peers: peers)
+                        if !waiting.isEmpty { WaitingSection(entries: waiting) }
+                    }
+                    WorkspaceListView(isCompact: isCompact)
+                }
             }
             .frame(maxHeight: .infinity)
         }

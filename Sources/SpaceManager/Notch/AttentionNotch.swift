@@ -189,6 +189,9 @@ final class AttentionNotch: ObservableObject {
     var expanded: Bool { mode != .hidden }
     @Published private(set) var errorMessage: String?
     @Published private(set) var previewID: String?
+    /// 지금 답을 쓰고 있는 질문. 그 줄이 길어져 질문 전문과 답 칸을 보이고, 마우스가 떠나도 노치가 접히지 않는다.
+    @Published private(set) var answeringID: String?
+    @Published private(set) var sendingID: String?
     let store: AttentionStore
     private var panel: AttentionPanel?
     private var badge: AttentionPanel?
@@ -281,18 +284,53 @@ final class AttentionNotch: ObservableObject {
         static let messageFont = NSFont.systemFont(ofSize: 12)
     }
 
+    /// 답할 수 있는 알림: 답을 돌려보낼 에이전트가 있다(AttentionAnswer.address). 누르면 칸으로 가는 대신 답 칸이 열린다.
+    func answerable(_ item: AttentionItem) -> Bool { AttentionAnswer.address(for: item) != nil }
+
+    func toggleAnswer(_ item: AttentionItem) {
+        answeringID = answeringID == item.id ? nil : item.id
+        errorMessage = nil
+        if answeringID != nil {
+            collapse?.cancel(); hoverWork?.cancel()
+            openedByHover = false
+            if mode != .details { mode = .details; contentMode = .details }
+            // 노치는 앱을 앞으로 부르지 않는 패널이다 — 키만 받아 글을 쓰게 한다.
+            panel?.makeKeyAndOrderFront(nil)
+        }
+        layout()
+    }
+
+    func send(_ item: AttentionItem, _ text: String) {
+        guard sendingID == nil else { return }
+        sendingID = item.id
+        Task {
+            do {
+                try await AttentionAnswer.send(item, answer: text, store: store)
+                if answeringID == item.id { answeringID = nil }
+                errorMessage = nil
+            } catch { errorMessage = "답을 못 보냈어요: \(error)" }
+            sendingID = nil
+            layout()
+        }
+    }
+
     func messageLines(_ item: AttentionItem) -> Int {
         let width = contentWidth - 2 * (Metrics.inset + Metrics.padding) - Metrics.indent
         let height = (item.displayMessage as NSString).boundingRect(
             with: CGSize(width: width, height: 1000), options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: Metrics.messageFont]).height
         let line = NSLayoutManager().defaultLineHeight(for: Metrics.messageFont)
-        return min(2, max(1, Int((height / line - 0.2).rounded(.up))))
+        return min(item.id == answeringID ? 8 : 2, max(1, Int((height / line - 0.2).rounded(.up))))
     }
-    func rowHeight(_ item: AttentionItem) -> CGFloat {
+    /// 제목과 본문 부분. 답 칸은 그 아래(composerHeight)에 붙는다.
+    func baseRowHeight(_ item: AttentionItem) -> CGFloat {
         guard item.state.needsAttention else { return Metrics.quietRow }
         return 9 + Metrics.titleHeight + 3 + CGFloat(messageLines(item)) * Metrics.lineHeight + 9
     }
+    func composerHeight(_ item: AttentionItem) -> CGFloat {
+        item.id == answeringID && item.state.needsAttention ? AnswerComposer.height(choices: item.choices) : 0
+    }
+    func rowHeight(_ item: AttentionItem) -> CGFloat { baseRowHeight(item) + composerHeight(item) }
     var listHeight: CGFloat {
         let groups = groups
         return Metrics.listTop + groups.reduce(0) { total, group in
@@ -352,7 +390,7 @@ final class AttentionNotch: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
         } else if region != 0 {
             collapse?.cancel()
-        } else if expanded && openedByHover {
+        } else if expanded && openedByHover && answeringID == nil {
             // Allow the pointer to briefly leave the edge while moving into the list.
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.hoverRegion == 0, self.openedByHover else { return }
@@ -388,6 +426,7 @@ final class AttentionNotch: ObservableObject {
         collapse?.cancel()
         hoverWork?.cancel()
         openedByHover = false
+        answeringID = nil
         mode = .hidden
         layout(animated: animated)
     }
@@ -712,9 +751,12 @@ private struct AttentionNotchView: View {
     }
 
     private func row(_ item: AttentionItem) -> some View {
-        AttentionRow(item: item, lines: controller.messageLines(item), height: controller.rowHeight(item),
+        AttentionRow(item: item, lines: controller.messageLines(item), height: controller.baseRowHeight(item),
+                     composerHeight: controller.composerHeight(item),
                      interactive: controller.mode == .details,
-                     open: { controller.open(item) }, dismiss: { controller.dismiss(item) })
+                     answerable: controller.answerable(item), sending: controller.sendingID == item.id,
+                     open: { controller.open(item) }, dismiss: { controller.dismiss(item) },
+                     toggleAnswer: { controller.toggleAnswer(item) }, send: { controller.send(item, $0) })
     }
 }
 
@@ -736,46 +778,64 @@ private struct AttentionRow: View {
     let item: AttentionItem
     let lines: Int
     let height: CGFloat
+    let composerHeight: CGFloat
     let interactive: Bool
+    let answerable: Bool
+    let sending: Bool
     let open: () -> Void
     let dismiss: () -> Void
+    let toggleAnswer: () -> Void
+    let send: (String) -> Void
     @State private var hovering = false
 
     private var quiet: Bool { !item.state.needsAttention }
+    private var answering: Bool { composerHeight > 0 }
     private typealias M = AttentionNotch.Metrics
 
     var body: some View {
-        Button(action: open) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 7) {
-                    Circle().fill(item.state.tint).frame(width: 6, height: 6)
-                    Text(item.project)
-                        .font(.system(size: quiet ? 12 : 13, weight: quiet ? .medium : .semibold))
-                        .foregroundStyle(.white.opacity(quiet ? 0.7 : 0.95)).lineLimit(1)
-                    Spacer(minLength: 8)
-                    Text(item.meta).font(.system(size: 11)).foregroundStyle(.white.opacity(0.36)).lineLimit(1)
-                        .opacity(hovering ? 0 : 1)
+        VStack(alignment: .leading, spacing: 0) {
+            // 답할 수 있는 질문은 누르면 답 칸이 열린다(칸으로 가는 길은 답 칸의 ↗). 나머지는 예전처럼 그 칸을 연다.
+            Button(action: answerable ? toggleAnswer : open) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 7) {
+                        Circle().fill(item.state.tint).frame(width: 6, height: 6)
+                        Text(item.project)
+                            .font(.system(size: quiet ? 12 : 13, weight: quiet ? .medium : .semibold))
+                            .foregroundStyle(.white.opacity(quiet ? 0.7 : 0.95)).lineLimit(1)
+                        Spacer(minLength: 8)
+                        Text(answerable && !answering ? "답하기" : item.meta)
+                            .font(.system(size: 11, weight: answerable && !answering ? .medium : .regular))
+                            .foregroundStyle(.white.opacity(answerable && !answering ? 0.55 : 0.36)).lineLimit(1)
+                            .opacity(hovering ? 0 : 1)
+                    }
+                    .frame(height: M.titleHeight)
+                    if !quiet {
+                        Text(item.displayMessage)
+                            .font(.system(size: 12)).foregroundStyle(.white.opacity(answering ? 0.8 : 0.62))
+                            .lineLimit(lines).lineSpacing(1)
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                            .frame(height: CGFloat(lines) * M.lineHeight, alignment: .topLeading)
+                            .padding(.leading, M.indent)
+                    }
                 }
-                .frame(height: M.titleHeight)
-                if !quiet {
-                    Text(item.displayMessage)
-                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.62))
-                        .lineLimit(lines).lineSpacing(1)
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
-                        .frame(height: CGFloat(lines) * M.lineHeight, alignment: .topLeading)
-                        .padding(.leading, M.indent)
-                }
+                .frame(height: height)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, M.padding)
-            .frame(height: height)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(.white.opacity(hovering && !item.source.isEmpty ? 0.07 : 0)))
-            .contentShape(Rectangle())
+            .buttonStyle(PressableStyle())
+            .help(item.message)
+            .accessibilityLabel("\(item.project), \(item.state.label), \(item.displayMessage)")
+            .accessibilityHint(answerable ? "답 쓰기" : item.source.isEmpty ? "" : "발신 세션 열기")
+            if answering {
+                AnswerComposer(choices: item.choices ?? [], sending: sending, palette: .notch, send: send,
+                               open: item.source.isEmpty ? nil : open)
+                    .padding(.leading, M.indent)
+                    .frame(height: composerHeight, alignment: .top)
+            }
         }
-        .buttonStyle(PressableStyle())
-        .help(item.message)
-        .accessibilityLabel("\(item.project), \(item.state.label), \(item.displayMessage)")
-        .accessibilityHint(item.source.isEmpty ? "" : "발신 세션 열기")
+        .padding(.horizontal, M.padding)
+        .frame(height: height + composerHeight, alignment: .top)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(.white.opacity(answering ? 0.06 : hovering && (answerable || !item.source.isEmpty) ? 0.07 : 0)))
         .overlay(alignment: .topTrailing) {
             Button(action: dismiss) {
                 Image(systemName: "xmark").font(.system(size: 9, weight: .bold))

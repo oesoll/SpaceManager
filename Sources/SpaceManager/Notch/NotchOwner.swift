@@ -173,6 +173,19 @@ final class NotchOwner: ObservableObject {
                     do { try notch.snapshot(to: path, compact: compact); completion(.ok(["path": path])) }
                     catch { completion(.error(String(describing: error))) }
                 }
+            case "attention.answer":
+                // 노치·사이드바의 답 칸과 같은 길(AttentionAnswer). sm notch answer ID TEXT로 시험하고 쓴다.
+                guard let id = r.string("id"), let item = store.items.first(where: { $0.id == id }) else {
+                    throw AttentionError("notification not found")
+                }
+                guard let text = r.string("text") else { throw AttentionError("text required") }
+                let store = store
+                Task {
+                    do {
+                        let delivery = try await AttentionAnswer.send(item, answer: text, store: store)
+                        completion(.ok(["answered": id, "to": delivery.address, "stage": delivery.stage]))
+                    } catch { completion(.error(String(describing: error))) }
+                }
             case "attention.open":
                 guard let id = r.string("id"), let item = store.items.first(where: { $0.id == id }) else {
                     throw AttentionError("notification not found")

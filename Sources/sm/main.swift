@@ -15,8 +15,10 @@ Mac app (sm here also draws the layout above; these verbs exist only on the Mac)
   sm show | hide | toggle   Show or hide all sm windows (the menu bar icon does the same; the notch stays)
   sm to-fine NAME[@HOST]    Move the pane showing NAME to a Fine tab (the session keeps running). Back: fine move TAB sm
   sm notify MESSAGE [--title T] [--state waiting|blocked|error|working|done] [--id KEY] [--source sm:NAME]
+           [--reply NAME@HOST] [--choices "A|B"]
                             Post to the notch (same --id updates it). To call SEOL use seol-notch instead.
-  sm notch [list] | dismiss ID | open ID | show | hide | status
+  sm notch [list] | dismiss ID | open ID | answer ID TEXT | show | hide | status
+                            answer: reply to a question as SEOL would from the notch (peer say --from seol)
   sm capture [-w WIN] FILE.png [--rect x,y,w,h]   Picture of an sm window only (never the whole screen)
   sm windows | sm window new|focus|close WIN
   sm activity · sm perf … · sm ping
@@ -569,10 +571,16 @@ do {
         let message = ([sub].compactMap { $0 } + rest).joined(separator: " ")
         guard !message.isEmpty else { throw CLIError(message: "usage: sm notify <message> [--title T] [--state S] [--id KEY]") }
         args = ["message": message, "key": flags["id"] ?? UUID().uuidString.lowercased(), "host": flags["host"] ?? "local"]
-        for field in ["title", "state", "source", "workspace"] { if let value = flags[field] { args[field] = value } }
+        for field in ["title", "state", "source", "workspace", "reply"] { if let value = flags[field] { args[field] = value } }
+        if let choices = flags["choices"] { args["choices"] = choices.components(separatedBy: "|") }
     case ("notch", nil), ("notch", "list"): command = "attention.list"
     case ("notch", "dismiss"): command = "attention.dismiss"; args["id"] = try need(1, "sm notch dismiss <id>")[0]
     case ("notch", "open"): command = "attention.open"; args["id"] = try need(1, "sm notch open <id>")[0]
+    case ("notch", "answer"):
+        command = "attention.answer"
+        let parts = try need(2, "sm notch answer <id> <text>")
+        args["id"] = parts[0]
+        args["text"] = parts.dropFirst().joined(separator: " ")
     case ("notch", "show"): command = "attention.show"
     case ("notch", "hide"): command = "attention.hide"
     case ("notch", "status"): command = "attention.status"

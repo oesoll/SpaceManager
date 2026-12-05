@@ -42,6 +42,11 @@ struct AttentionItem: Codable, Equatable, Identifiable {
     var updatedAt: Date
     /// The sender's tmux session. Optional so history written before grouping still loads.
     var workspace: String? = nil
+    /// 답을 돌려보낼 peer 주소(NAME@HOST). seol-notch가 질문을 올릴 때 단다. 없으면 AttentionAnswer가 이 알림이
+    /// 가리키는 peer 행에서 찾는다(옛 seol-notch, 훅·터미널 알림).
+    var reply: String? = nil
+    /// SEOL이 누르기만 하면 되는 답. 없으면 글로만 답한다.
+    var choices: [String]? = nil
 
     var address: String { source.isEmpty ? host : "\(host):\(source)" }
     /// The group the notch shows this under: a tmux session, Fine itself, or the host.
@@ -53,7 +58,7 @@ struct AttentionItem: Codable, Equatable, Identifiable {
         ["id": id, "key": key, "host": host, "source": source,
          "fingerprint": fingerprint, "title": title, "message": message,
          "state": state.rawValue, "updatedAt": Self.timestamp.string(from: updatedAt),
-         "workspace": workspace ?? ""]
+         "workspace": workspace ?? "", "reply": reply ?? "", "choices": choices ?? []]
     }
     /// 목록을 내줄 때마다 항목마다 새로 만들면 attention.list 한 번에 수십 개다(11/02 프로파일).
     nonisolated(unsafe) private static let timestamp = ISO8601DateFormatter()
@@ -138,6 +143,11 @@ final class AttentionStore: ObservableObject {
         let message = try field("message", max: 8000)
         let fingerprint = try field("fingerprint", max: 120)
         let workspace = try field("workspace", max: 100)
+        let reply = try field("reply", max: 140)
+        guard reply.isEmpty || reply.range(of: "^[\\w][\\w.-]{0,63}@[A-Za-z0-9][A-Za-z0-9_.-]*$", options: .regularExpression) != nil else {
+            throw AttentionError("reply must be NAME@HOST")
+        }
+        let choices = try Self.choices(args["choices"])
         guard host.range(of: "^[A-Za-z0-9][A-Za-z0-9_.-]*$", options: .regularExpression) != nil,
               !key.isEmpty, !title.isEmpty else { throw AttentionError("host, key and title are required") }
         // sm:NAME is an sm session (no tmux pane or Fine tab); AttentionRouter opens it with `sm reveal`.
@@ -154,14 +164,16 @@ final class AttentionStore: ObservableObject {
         let identity = try JSONEncoder().encode([host, source.lowercased(), key]).base64EncodedString()
         let item = AttentionItem(id: identity, key: key, host: host, source: source.lowercased(),
                                  fingerprint: fingerprint, title: title, message: message, state: state, updatedAt: now,
-                                 workspace: workspace.isEmpty ? nil : workspace)
+                                 workspace: workspace.isEmpty ? nil : workspace,
+                                 reply: reply.isEmpty ? nil : reply, choices: choices.isEmpty ? nil : choices)
         // A resumed conversation reports from its new tab or pane; the old address is gone.
         let moved = { (other: AttentionItem) in
             item.isSessionKey && other.host == item.host && other.key == item.key && other.id != identity
         }
         let old = items.first { $0.id == identity } ?? items.first(where: moved)
         if let old, old.id == identity, old.state == state, old.message == message, old.title == title,
-           old.workspace == item.workspace, now.timeIntervalSince(old.updatedAt) < Self.repeatWindow {
+           old.workspace == item.workspace, old.reply == item.reply, old.choices == item.choices,
+           now.timeIntervalSince(old.updatedAt) < Self.repeatWindow {
             return old
         }
         var next = items.filter { $0.id != identity && !moved($0) }
@@ -172,6 +184,36 @@ final class AttentionStore: ObservableObject {
         if state.needsAttention && changed && !item.isPing { onAttention?() }
         scheduleExpiry(now: now)
         return item
+    }
+
+    /// 선택지: 문자열 목록(peer가 보내는 꼴)이나 줄마다 하나인 문자열(sm notify --choices).
+    static func choices(_ value: Any?) throws -> [String] {
+        guard let value, !(value is NSNull) else { return [] }
+        let raw: [Any]
+        if let list = value as? [Any] { raw = list }
+        else if let text = value as? String { raw = text.components(separatedBy: "\n") }
+        else { throw AttentionError("choices must be a list of strings") }
+        let list = try raw.map { entry -> String in
+            guard let text = entry as? String else { throw AttentionError("choices must be a list of strings") }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+        guard list.count <= 6, list.allSatisfy({ $0.count <= 80 && !$0.contains("\0") }) else {
+            throw AttentionError("at most 6 choices of 80 characters each")
+        }
+        return list
+    }
+
+    /// SEOL이 답을 보낸 질문은 끝남이 되어 잠깐(doneLifetime) "보냈어요"를 보여 준 뒤 걷힌다.
+    /// 질문과 답의 원문은 AttentionAnswer가 ~/.space-manager/answers.jsonl에 남긴다.
+    func markAnswered(id: String, answer: String, now: Date = Date()) throws {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { throw AttentionError("notification not found") }
+        var next = items
+        next[index].state = .done
+        next[index].message = "답을 보냈어요 · " + answer
+        next[index].choices = nil
+        next[index].updatedAt = now
+        try commit(next)
+        scheduleExpiry(now: now)
     }
 
     func dismiss(id: String) throws {

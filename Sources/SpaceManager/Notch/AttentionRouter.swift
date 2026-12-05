@@ -37,6 +37,11 @@ enum AttentionRouter {
         try await control("ws.select", ["ws": id])
     }
 
+    /// 알림 없이 막힌 에이전트(권한 화면 등)를 앞으로: `sm show NAME@HOST`와 같은 길이다.
+    static func reveal(agent: PeerAgent) async throws {
+        try await control("session.reveal", ["target": agent.name + "@" + agent.host])
+    }
+
     @discardableResult
     private static func control(_ command: String, _ args: [String: Any]) async throws -> Any {
         try await withCheckedThrowingContinuation { continuation in
