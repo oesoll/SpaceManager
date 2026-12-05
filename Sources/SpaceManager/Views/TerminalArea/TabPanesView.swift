@@ -389,7 +389,7 @@ struct LayoutTabView: View {
     static let layoutSpring = Animation.spring(response: 0.32, dampingFraction: 1.0)
     /// 위 스프링이 눈에 띄게 움직이는 시간. 그동안 터미널은 크기를 그대로 두고, 멈춘 뒤 한 번만 새 크기를 받는다 —
     /// 프레임마다 크기를 바꾸면 에이전트가 프레임마다 화면을 다시 그린다.
-    static let layoutSettle: TimeInterval = 0.42
+    static let layoutSettle: TimeInterval = 0.26
 
     /// 애니메이션을 거는 모양: 끄는 중의 몫은 넣지 않는다(끄는 동안은 손을 1:1로 따라가야 한다).
     private struct Shape: Equatable {
@@ -538,6 +538,7 @@ struct LayoutTabView: View {
                      drag: isShown && multiple && zoomed == false && pending == nil ? swapHandlers(for: id, frames: frames, origin: origin) : nil,
                      isLifted: swap?.pane == id,
                      isDropTarget: swap?.target == id && swap?.side == nil)
+                .environment(\.paneFocused, isShown && (!multiple || focused == id))
         }
     }
 

@@ -62,11 +62,17 @@ private struct ReconnectingBadge: View {
 /// SwiftUI 계층이 실제 창의 터미널을 빼앗지 않도록 창에 붙은 호스트만 claim한다.
 /// 겹쳐 둔 배치 탭 가운데 지금 보이는 탭 안인가(`LayoutTabView`가 정한다). 기본은 보인다.
 private struct PaneShownKey: EnvironmentKey { static let defaultValue = true }
+private struct PaneFocusedKey: EnvironmentKey { static let defaultValue = true }
 
 extension EnvironmentValues {
     var paneShown: Bool {
         get { self[PaneShownKey.self] }
         set { self[PaneShownKey.self] = newValue }
+    }
+
+    var paneFocused: Bool {
+        get { self[PaneFocusedKey.self] }
+        set { self[PaneFocusedKey.self] = newValue }
     }
 }
 
@@ -74,6 +80,7 @@ struct SessionTerminalWrapper: NSViewRepresentable {
     let session: TerminalSession
     @EnvironmentObject private var terminalLayout: TerminalLayoutTransition
     @Environment(\.paneShown) private var shown
+    @Environment(\.paneFocused) private var isFocused
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
@@ -97,6 +104,7 @@ struct SessionTerminalWrapper: NSViewRepresentable {
         host.animatesTransitions = !reduceMotion
         if let director = session.stageDirector {
             // 세션 패널: 표면 대신 무대를 둔다. 보이는 패널만 무대를 깨운다(보는 것이 곧 깨우기).
+            director.stage.isShown = shown
             host.showStage(director.stage)
             if shown { director.begin() }
             return host
@@ -113,11 +121,12 @@ struct SessionTerminalWrapper: NSViewRepresentable {
         terminalLayout.attach(host)
         host.animatesTransitions = !reduceMotion
         if let director = session.stageDirector {
+            director.stage.isShown = shown
             let changed = host.showStage(director.stage)
             if shown {
                 let starting = !director.isActive
                 director.begin()
-                if (changed || starting) && host.window != nil { session.focusTerminal() }
+                if isFocused && (changed || starting) && host.window != nil { session.focusTerminal() }
             }
             return
         }
@@ -125,8 +134,8 @@ struct SessionTerminalWrapper: NSViewRepresentable {
         let terminal = session.getOrCreateTerminal()
         terminal.isShown = shown
         let changed = host.show(terminal)
-        // 포커스는 실제 화면에 있는 계층에서만
-        if changed && host.window != nil && shown {
+        // 포커스는 실제 화면에 있는 포커스 패널에서만
+        if isFocused && changed && host.window != nil && shown {
             session.focusTerminal()
         }
     }
@@ -208,7 +217,7 @@ final class TerminalHostView: NSView {
     private func releaseWhenStill(previous: NSRect?, checks: Int) {
         guard !resizeDeferred else { return }
         settling = true
-        if bounds == previous || checks >= 40 {
+        if bounds == previous || checks >= 12 {
             settling = false
             updateViewport()
             return

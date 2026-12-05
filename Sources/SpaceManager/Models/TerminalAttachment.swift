@@ -31,6 +31,7 @@ enum TerminalAttachment: Equatable {
             // ~/.smux/bin이 없고, 패널의 로그인 셸(-lc)은 그 경로를 넣는 대화형 설정을 읽지 않는다 — 10/31 모든
             // 패널이 "command not found: sm-session"으로 끊겼다.
             return "exec " + Self.quote(SessionLayer.executable) + " attach " + Self.quote(name + "@" + host)
+                + (noScreen ? " --no-screen" : "")
         }
     }
 

@@ -252,7 +252,7 @@ class AppState: ObservableObject {
         }
     }
 
-    func selectWorkspace(_ workspace: Workspace) {
+    func selectWorkspace(_ workspace: Workspace, caller: String = #fileID, line: Int = #line) {
         selectedWorkspace = workspace
         selectedProject = Project(path: workspace.rootPath, name: workspace.name)
         persistWindowState()

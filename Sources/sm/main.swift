@@ -58,28 +58,45 @@ func alignedTable(_ rows: [[String]]) -> String {
     }.joined(separator: "\n")
 }
 
-func send(_ command: String, _ args: [String: Any]) throws -> [String: Any] {
-    if !FileManager.default.fileExists(atPath: socketPath) {
-        FileHandle.standardError.write("sm: SpaceManager not running — launching…\n".data(using: .utf8)!)
-        let open = Process(); open.executableURL = URL(fileURLWithPath: "/usr/bin/open"); open.arguments = ["-g", "-b", bundleID]
-        try open.run(); open.waitUntilExit()
-        let deadline = Date().addingTimeInterval(15)
-        while !FileManager.default.fileExists(atPath: socketPath) && Date() < deadline { usleep(200_000) }
-        usleep(300_000)
-    }
+private func connectControlSocket() -> Int32? {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    guard fd >= 0 else { throw CLIError(message: "socket: \(String(cString: strerror(errno)))") }
-    defer { close(fd) }
+    guard fd >= 0 else { return nil }
+    var timeout = timeval(tv_sec: 10, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
     var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX)
     let bytes = Array(socketPath.utf8CString)
     withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes.map { UInt8(bitPattern: $0) }) }
     let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-    guard rc == 0 else { throw CLIError(message: "cannot connect to \(socketPath): \(String(cString: strerror(errno))) — is SpaceManager (with control server) running?") }
+    if rc == 0 { return fd }
+    close(fd)
+    return nil
+}
+
+func send(_ command: String, _ args: [String: Any]) throws -> [String: Any] {
+    var fd = connectControlSocket()
+    if fd == nil && (errno == ENOENT || errno == ECONNREFUSED) {
+        FileHandle.standardError.write("sm: SpaceManager not running — launching…\n".data(using: .utf8)!)
+        let open = Process(); open.executableURL = URL(fileURLWithPath: "/usr/bin/open"); open.arguments = ["-g", "-b", bundleID]
+        try open.run(); open.waitUntilExit()
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline {
+            if let connected = connectControlSocket() {
+                fd = connected
+                break
+            }
+            usleep(200_000)
+        }
+    }
+    guard let connectedFD = fd else {
+        throw CLIError(message: "cannot connect to \(socketPath): \(String(cString: strerror(errno))) — is SpaceManager (with control server) running?")
+    }
+    defer { close(connectedFD) }
     var payload = try JSONSerialization.data(withJSONObject: ["command": command, "args": args])
     payload.append(UInt8(ascii: "\n"))
-    payload.withUnsafeBytes { raw in _ = write(fd, raw.baseAddress!, raw.count) }
+    payload.withUnsafeBytes { raw in _ = write(connectedFD, raw.baseAddress!, raw.count) }
     var data = Data(); var buf = [UInt8](repeating: 0, count: 65536)
-    while true { let n = read(fd, &buf, buf.count); if n <= 0 { break }; data.append(buf, count: n); if data.last == UInt8(ascii: "\n") { break } }
+    while true { let n = read(connectedFD, &buf, buf.count); if n <= 0 { break }; data.append(buf, count: n); if data.last == UInt8(ascii: "\n") { break } }
     guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CLIError(message: "bad response") }
     if obj["ok"] as? Bool != true { throw CLIError(message: obj["error"] as? String ?? "unknown error") }
     return obj
@@ -302,7 +319,7 @@ func findSidebar(_ ref: String, in entries: [SidebarEntry]) -> SidebarEntry? {
 func wsRef(_ e: SidebarEntry) -> String { e.host == "mac" ? e.layout : e.layout + "@" + e.host }
 
 func requireSidebar(_ ref: String) -> (SidebarEntry, [SidebarEntry]) {
-    guard let entries = sidebarEntries() else { fail("sm 앱이 꺼져 있다 — 사이드바는 앱이 켜져 있어야 바꾼다 (open -a WorkspaceManager)") }
+    guard let entries = sidebarEntries() else { fail("sm 앱이 꺼져 있다 — 사이드바는 앱이 켜져 있어야 바꾼다 (open -a SpaceManager)") }
     guard let entry = findSidebar(ref, in: entries) else {
         let names = entries.map { $0.name == $0.layout ? wsRef($0) : "\(wsRef($0))(\($0.name))" }
         fail("사이드바에 \(ref) 워크스페이스가 없다 — 있는 것: " + names.joined(separator: ", "))
@@ -486,13 +503,18 @@ var i = 0
 while i < argv.count {
     let a = argv[i]
     switch a {
+    case "--":
+        positional.append(contentsOf: argv[(i + 1)...])
+        i = argv.count
+        continue
     case "--json": wantJSON = true
     case "--no-focus": noFocus = true
     case "-w", "--window": i += 1; windowArg = i < argv.count ? argv[i] : nil
     case "--name", "--host", "--model", "--effort", "-n", "--limit", "--rect", "--burst", "--every", "--do",
          "--title", "--state", "--id", "--source", "--workspace":
         i += 1; flags[a.hasPrefix("--") ? String(a.dropFirst(2)) : "limit"] = i < argv.count ? argv[i] : ""
-    case "-h", "--help", "help": print(appUsage); exit(0)
+    case "-h", "--help": print(appUsage); exit(0)
+    case "help" where positional.count <= 1 && argv.count <= 2: print(appUsage); exit(0)
     default: positional.append(a)
     }
     i += 1

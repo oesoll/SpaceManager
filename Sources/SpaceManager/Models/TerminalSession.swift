@@ -144,8 +144,10 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     }
 
     private func launchArguments(startDirectory: String, noScreen: Bool = false) -> [String] {
-        Self.launchArguments(attachment: attachment, remoteHost: remoteHost, workingDirectory: workingDirectory,
-                             exitStatusPath: exitStatusPath, noScreen: noScreen)
+        // Stage-managed panes use SessionStageDirector and ignore the exit status code, so exec sm-session directly without keeping zsh alive.
+        let exitFile = stageDirectorStorage != nil ? nil : exitStatusPath
+        return Self.launchArguments(attachment: attachment, remoteHost: remoteHost, workingDirectory: workingDirectory,
+                                    exitStatusPath: exitFile, noScreen: noScreen)
     }
 
     /// 로그인 셸 인자: 세션 패널은 `sm-session attach`, 원격 셸 패널은 ssh 한 줄, 로컬 셸 패널은 그냥 로그인 셸.
@@ -240,13 +242,13 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     }
 
     private func surfaceExited(_ view: GhosttyTerminalView, code reported: Int32, connectedFor: TimeInterval) {
-        let code = recordedExit(or: reported)
         if let stageDirectorStorage {
             // 무대가 맡은 패널: 일부러 내린 것인지, 끊겨서 다시 붙어야 하는지는 무대가 안다. 무대가 쉬는 중(내림)이어도
             // 넘긴다 — 그래야 일부러 끝낸 표면의 기록이 지워진다.
             MainActor.assumeIsolated { stageDirectorStorage.surfaceExited(view) }
             return
         }
+        let code = recordedExit(or: reported)
         if view === pendingView {
             pendingTimer?.invalidate()
             pendingView = nil

@@ -89,6 +89,11 @@ final class ControlServer {
                 if errno == EINTR { continue }
                 return
             }
+            var enabled: Int32 = 1
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
+            var timeout = timeval(tv_sec: 5, tv_usec: 0)
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             DispatchQueue.global(qos: .utility).async { [weak self] in self?.serve(client) }
         }
     }
@@ -105,15 +110,17 @@ final class ControlServer {
         let finish: (ControlResponse) -> Void = { response in
             var out = (try? JSONSerialization.data(withJSONObject: response.json)) ?? Data()
             out.append(UInt8(ascii: "\n"))
-            out.withUnsafeBytes { raw in
-                var offset = 0
-                while offset < raw.count {
-                    let n = write(client, raw.baseAddress! + offset, raw.count - offset)
-                    if n <= 0 { break }
-                    offset += n
+            DispatchQueue.global(qos: .utility).async {
+                out.withUnsafeBytes { raw in
+                    var offset = 0
+                    while offset < raw.count {
+                        let n = write(client, raw.baseAddress! + offset, raw.count - offset)
+                        if n <= 0 { break }
+                        offset += n
+                    }
                 }
+                close(client)
             }
-            close(client)
         }
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let command = obj["command"] as? String else {

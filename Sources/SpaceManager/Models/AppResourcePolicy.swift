@@ -35,8 +35,9 @@ final class AppResourcePolicy {
 
     private func refresh() {
         let visible = NSApp?.windows.contains {
-            Self.isVisible(isVisible: $0.isVisible, isMiniaturized: $0.isMiniaturized,
-                           isOccluded: !$0.occlusionState.contains(.visible))
+            !($0 is NSPanel) && $0.canBecomeMain && Self.isVisible(
+                isVisible: $0.isVisible, isMiniaturized: $0.isMiniaturized,
+                isOccluded: !$0.occlusionState.contains(.visible))
         } ?? false
         guard visible != hasVisibleWindows else { return }
         hasVisibleWindows = visible

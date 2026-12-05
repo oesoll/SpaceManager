@@ -249,11 +249,16 @@ final class AttentionStore: ObservableObject {
 
     /// 에이전트가 다시 일하거나 끝났으면, 그 패널의 쉼 알림(터미널 알림, 훅의 세션 알림)은 더 기다리는 게 아니다. peer가 알려 주는 상태만 믿는다
     /// (조용함을 끝남으로 읽지 않는다): 알림 뒤에 working이 됐거나, gone이다. 질문 알림은 건드리지 않는다.
-    func settle(with agents: [PeerAgent], now: Date = Date()) {
+    func settle(with agents: [PeerAgent], now: Date = Date(), localHost: String = PeerDirectory.shared.localHostName) {
         var changed = false
         let next = items.compactMap { original -> AttentionItem? in
-            guard original.isTerminalPing || original.isSessionKey, original.state.needsAttention, let name = original.smSession,
-                  let agent = agents.first(where: { $0.name == name && $0.host == original.host && !$0.isStale }) else { return original }
+            guard original.isTerminalPing || original.isSessionKey, original.state.needsAttention, let name = original.smSession else {
+                return original
+            }
+            let normalizedHost = original.host == "local" ? localHost : original.host
+            guard let agent = agents.first(where: { $0.name == name && $0.host == normalizedHost && !$0.isStale }) else {
+                return original
+            }
             if agent.state == .gone { changed = true; return nil }
             if agent.state == .working && agent.since > original.updatedAt {
                 var item = original

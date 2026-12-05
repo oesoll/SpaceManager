@@ -40,24 +40,24 @@ struct WorkspaceListView: View {
                     .accessibilityHidden(isCompact)
             } else {
                 ForEach(appState.workspaces) { workspace in
-                    WorkspaceRow(
-                        workspace: workspace,
-                        isCompact: isCompact,
-                        isSelected: appState.selectedWorkspace?.id == workspace.id,
-                        lastConversation: lastConversation(for: workspace),
-                        isGenerating: isGenerating(workspace),
-                        attention: appState.agentRollup(for: workspace, directory: peers),
-                        tint: FolderTint.color(for: workspace.folderColor),
-                        onChangeHost: { changeHost(workspace, to: $0) }
-                    )
-                    .onTapGesture {
+                    Button {
                         appState.selectWorkspace(workspace)
+                    } label: {
+                        WorkspaceRow(
+                            workspace: workspace,
+                            isCompact: isCompact,
+                            isSelected: appState.selectedWorkspace?.id == workspace.id,
+                            lastConversation: lastConversation(for: workspace),
+                            isGenerating: isGenerating(workspace),
+                            attention: appState.agentRollup(for: workspace, directory: peers),
+                            tint: FolderTint.color(for: workspace.folderColor),
+                            onChangeHost: { changeHost(workspace, to: $0) }
+                        )
                     }
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { appState.selectWorkspace(workspace) }
+                    .buttonStyle(.plain)
                     .onDrag {
                         draggingWorkspace = workspace
-                        return NSItemProvider(object: workspace.id.uuidString as NSString)
+                        return NSItemProvider(object: ("sm-workspace:" + workspace.id.uuidString) as NSString)
                     }
                     .onDrop(
                         of: [UTType.text],
@@ -310,6 +310,10 @@ private struct WorkspaceDropDelegate: DropDelegate {
     @Binding var dragging: Workspace?
     let moveAction: (_ source: Int, _ destination: Int) -> Void
 
+    func validateDrop(info: DropInfo) -> Bool {
+        dragging != nil
+    }
+
     func dropEntered(info: DropInfo) {
         guard let dragging, dragging != target else { return }
         let current = workspaces()
@@ -321,7 +325,7 @@ private struct WorkspaceDropDelegate: DropDelegate {
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
+        dragging != nil ? DropProposal(operation: .move) : DropProposal(operation: .forbidden)
     }
 
     func performDrop(info: DropInfo) -> Bool {

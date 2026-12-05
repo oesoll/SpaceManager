@@ -192,6 +192,12 @@ struct AttentionTests {
         // a question nobody answered in 3 days leaves too (its original stays in the decision box)
         try store.expire(now: t0.addingTimeInterval(AttentionStore.questionLifetime + 1))
         #expect(store.items.isEmpty)
+
+        // local host notifications normalize "local" to localHostName when settling against PeerAgent
+        try store.post(["host": "local", "source": "sm:local1", "key": "terminal:local1@local", "title": "local1", "state": "waiting"], now: t0)
+        store.settle(with: [PeerAgent(id: "local1-id", name: "local1", host: "mac", target: "sm:local1", state: .working, since: t0.addingTimeInterval(5))],
+                     now: t0.addingTimeInterval(10), localHost: "mac")
+        #expect(store.items.first { $0.key == "terminal:local1@local" }?.state == .done)
     }
 
     @Test func oldPerObjectPaneKeysAreDroppedOnceAtStart() throws {

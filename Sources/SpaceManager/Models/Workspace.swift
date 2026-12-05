@@ -136,5 +136,11 @@ struct Workspace: Codable, Identifiable, Equatable {
 
     static func == (lhs: Workspace, rhs: Workspace) -> Bool {
         lhs.id == rhs.id
+            && lhs.rootPath == rhs.rootPath
+            && lhs.customName == rhs.customName
+            && lhs.additionalProjects == rhs.additionalProjects
+            && lhs.layoutName == rhs.layoutName
+            && lhs.remoteHost == rhs.remoteHost
+            && lhs.folderColor == rhs.folderColor
     }
 }

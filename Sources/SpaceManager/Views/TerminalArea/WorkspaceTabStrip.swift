@@ -58,7 +58,7 @@ struct WorkspaceTabStrip: View {
                                 .id(item.id)
                                 .onDrag {
                                     dragging = item.id
-                                    return NSItemProvider(object: item.id as NSString)
+                                    return NSItemProvider(object: ("sm-tab:" + item.id) as NSString)
                                 }
                                 .onDrop(of: [UTType.text], delegate: ChipDrop(index: index, dragging: $dragging,
                                                                                dropIndex: $dropIndex) { from in
@@ -96,34 +96,33 @@ private struct TabChip: View {
     @State private var isHovering = false
 
     var body: some View {
-        HStack(spacing: 5) {
-            if let attention = item.attention, attention >= .working {
-                AgentStateMark(attention: attention)
+        Button(action: onSelect) {
+            HStack(spacing: 5) {
+                if let attention = item.attention, attention >= .working {
+                    AgentStateMark(attention: attention)
+                }
+                Text(item.isZoomed ? item.name + " Z" : item.name)
+                    .font(.system(size: 11.5, weight: item.isActive ? .semibold : .regular))
+                    .foregroundStyle(Color(item.isActive ? Chrome.textPrimary : Chrome.textSecondary))
+                    .italic(item.isPending)
+                    .lineLimit(1)
             }
-            Text(item.isZoomed ? item.name + " Z" : item.name)
-                .font(.system(size: 11.5, weight: item.isActive ? .semibold : .regular))
-                .foregroundStyle(Color(item.isActive ? Chrome.textPrimary : Chrome.textSecondary))
-                .italic(item.isPending)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: WorkspaceTabStrip.height - 2)
-        .background {
-            // 활성 면은 렌더 서버에서 페이드한다 — 탭을 바꾸는 순간은 메인 스레드가 새 배치를 그리느라
-            // 바빠서, SwiftUI 페이드는 몇 장면으로 끊겼다(SEOL 10/31). 호버 면은 페이드 없이 바로 바뀐다.
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(isHovering && !item.isActive ? Chrome.hover : .clear))
-                FadingFill(isOn: item.isActive, color: Chrome.accent.withAlphaComponent(0.16))
+            .padding(.horizontal, 10)
+            .frame(height: WorkspaceTabStrip.height - 2)
+            .background {
+                // 활성 면은 렌더 서버에서 페이드한다 — 탭을 바꾸는 순간은 메인 스레드가 새 배치를 그리느라
+                // 바빠서, SwiftUI 페이드는 몇 장면으로 끊겼다(SEOL 10/31). 호버 면은 페이드 없이 바로 바뀐다.
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(isHovering && !item.isActive ? Chrome.hover : .clear))
+                    FadingFill(isOn: item.isActive, color: Chrome.accent.withAlphaComponent(0.16))
+                }
             }
+            .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        // 한 번 누르면 바로 고른다. 두 번 누르기와 한 번 누르기를 같은 자리에 차례로 걸면 SwiftUI는 한 번
-        // 누른 것을 두 번째 클릭이 오는지 더블클릭 간격만큼 기다렸다가 처리해, 탭을 누를 때마다 늦었다
-        // (SEOL 10/31 "완전히 로드된 이후에도 딜레이"). 두 번 누르기는 나란히(simultaneous) 받는다 — 첫
-        // 클릭에 그 탭이 골라진 뒤 이름 바꾸기가 뜬다.
-        .onTapGesture(perform: onSelect)
+        // 한 번 누르면 바로 고른다. 두 번 누르기는 나란히(simultaneous) 받아 첫 클릭을 지연시키지 않는다.
         .simultaneousGesture(TapGesture(count: 2).onEnded { rename() })
         .contextMenu {
             if !item.notices.isEmpty {
@@ -196,9 +195,12 @@ private struct ChipDrop: DropDelegate {
     @Binding var dropIndex: Int?
     let move: (String) -> Void
 
-    func dropEntered(info: DropInfo) { dropIndex = index }
+    func validateDrop(info: DropInfo) -> Bool { dragging != nil }
+    func dropEntered(info: DropInfo) { if dragging != nil { dropIndex = index } }
     func dropExited(info: DropInfo) { if dropIndex == index { dropIndex = nil } }
-    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        dragging != nil ? DropProposal(operation: .move) : DropProposal(operation: .forbidden)
+    }
 
     func performDrop(info: DropInfo) -> Bool {
         defer { dragging = nil; dropIndex = nil }

@@ -152,7 +152,7 @@ private final class RemoteFollower {
         process.standardInput = FileHandle.nullDevice
         out.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
+            guard !chunk.isEmpty else { handle.readabilityHandler = nil; return }
             DispatchQueue.main.async { self?.consume(chunk) }
         }
         process.terminationHandler = { [weak self] _ in
