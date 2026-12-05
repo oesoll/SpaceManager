@@ -57,4 +57,43 @@ extension AppState {
         }
         attempt()
     }
+
+    /// 사이드바 활동 목록이나 퀵 스위처(⌘K)에서 에이전트를 눌렀을 때, 이 창이 가진 워크스페이스 중
+    /// 해당 에이전트가 속한 곳을 찾아 패널로 바로 이동한다.
+    @discardableResult
+    func revealPeerAgent(_ agent: PeerAgent) -> Bool {
+        // 1) 이미 배치의 어느 패널에 올라가 있는 경우
+        for workspace in workspaces {
+            let key = layoutKey(for: workspace)
+            if let layout = LayoutDirectory.shared.layouts[key],
+               let pane = layout.panes.first(where: { paneID, _ in
+                   guard let found = layout.agent(inPane: paneID) else { return false }
+                   return found.name.caseInsensitiveCompare(agent.name) == .orderedSame && found.host == agent.host
+               })?.key {
+                reveal(session: agent.name, in: workspace, layoutKey: key, pane: pane) { _ in }
+                return true
+            }
+        }
+        // 2) 배치에 아직 안 올라갔거나 원격 배치를 아직 안 열었을 때: 호스트 + 작업 경로로 워크스페이스 추정
+        let localHost = PeerDirectory.shared.localHostName
+        let matched = workspaces.first { workspace in
+            let wsHost = sessionHost(for: workspace) ?? localHost
+            guard wsHost == agent.host else { return false }
+            if let cwd = agent.cwd, !cwd.isEmpty {
+                let wsPath = workspace.isRemote ? workspace.remoteDirectoryPath : workspace.rootPath
+                let normalizedCwd = (cwd as NSString).standardizingPath
+                let normalizedWs = (wsPath as NSString).standardizingPath
+                if normalizedCwd == normalizedWs || normalizedCwd.hasPrefix(normalizedWs + "/") {
+                    return true
+                }
+            }
+            return agent.name.lowercased().hasPrefix(workspace.effectiveLayoutName.lowercased() + "-")
+        }
+        if let workspace = matched {
+            let key = layoutKey(for: workspace)
+            reveal(session: agent.name, in: workspace, layoutKey: key, pane: nil) { _ in }
+            return true
+        }
+        return false
+    }
 }

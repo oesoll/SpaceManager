@@ -26,6 +26,7 @@ class AppState: ObservableObject {
 
     @Published var showNewWorkspaceSheet = false
     @Published var showAddProjectSheet = false
+    @Published var showQuickSwitcher = false
 
     /// 창별 라이트/다크 — 전역(NSApp)이 아니라 이 창의 NSWindow.appearance에 적용된다.
     /// 레거시 전역 선택(UserDefaults)을 새 창의 기본값으로 승계한다.

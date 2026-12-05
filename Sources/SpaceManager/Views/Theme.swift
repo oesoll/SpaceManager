@@ -30,6 +30,8 @@ enum Chrome {
     /// 활동 점. tmux(테두리·현재 탭·메시지)와 같은 warmPink라 앱과 터미널이 한 강조색을 쓴다.
     /// 라이트는 흰 바탕에서 읽히도록 한 단 짙다.
     static let accent = dynamic(dark: 0xf27380, light: 0xc8485a)
+    /// 작은 숫자 알약(빠른 이동의 개수 표시).
+    static let badgeFill = dynamic(dark: 0x2b2b30, light: 0xebebea)
 
     static func dynamic(dark: UInt32, light: UInt32) -> NSColor {
         NSColor(name: nil) { appearance in
@@ -123,5 +125,24 @@ struct SidebarSectionHeader<Trailing: View>: View {
         .padding(.horizontal, 16)
         .padding(.top, 14)
         .padding(.bottom, 8)
+    }
+}
+
+/// 하니스별 은은한 틴트(빠른 이동의 에이전트 배지). 터미널 본문과 다투지 않게 채도를 눌러 쓴다.
+enum HarnessTint {
+    static func background(for kind: String?) -> NSColor {
+        switch kind {
+        case "claude": Chrome.dynamic(dark: 0x3b2720, light: 0xf7e7e0)
+        case "codex": Chrome.dynamic(dark: 0x1f302c, light: 0xe1f2ec)
+        default: Chrome.badgeFill
+        }
+    }
+
+    static func foreground(for kind: String?) -> NSColor {
+        switch kind {
+        case "claude": Chrome.dynamic(dark: 0xe89a78, light: 0xb8532a)
+        case "codex": Chrome.dynamic(dark: 0x7bcbb4, light: 0x1b7a5e)
+        default: Chrome.textSecondary
+        }
     }
 }

@@ -160,6 +160,12 @@ struct AppCommands: Commands {
             }
             .keyboardShortcut("j", modifiers: .command)
             .disabled(!isWorkspaceWindow)
+
+            Button("빠른 이동…") {
+                appState?.showQuickSwitcher.toggle()
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .disabled(!isWorkspaceWindow)
         }
     }
 }

@@ -50,6 +50,15 @@ struct ContentView: View {
 
     var body: some View {
         workspaceLayout
+        .overlay {
+            if appState.showQuickSwitcher {
+                QuickSwitcherOverlay()
+                    .environmentObject(appState)
+                    .zIndex(20)
+            }
+        }
+        .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.28, dampingFraction: 1.0),
+                   value: appState.showQuickSwitcher)
         // Extend both panels into the titlebar; only the narrow outer frame remains.
         .ignoresSafeArea(.container, edges: .top)
         .background {
