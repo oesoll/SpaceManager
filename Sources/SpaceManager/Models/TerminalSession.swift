@@ -120,18 +120,10 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         cancelReconnectTimer()
         let startDir = FileManager.default.fileExists(atPath: workingDirectory)
             ? workingDirectory : NSHomeDirectory()
-        var launch = Self.ghosttyLaunch(
+        let launch = Self.ghosttyLaunch(
             arguments: launchArguments(startDirectory: startDir, noScreen: noScreen),
             environment: launchEnvironment(),
             workingDirectory: startDir)
-        if case .agent(let name, let host, _) = attachment {
-            // Restored panes can be ready before peer's directory. The view also checks
-            // the prompt and cursor on screen before showing any pending text.
-            let kind = PeerDirectory.shared.agents.first { $0.name == name && $0.host == host }?.kind
-            if kind == nil || kind == "claude" || kind == "codex" {
-                launch.environment["GHOSTTY_TERMINAL_AGENT_PROMPT"] = kind ?? "detect"
-            }
-        }
         let hint = sizeHint.flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil }
         let view = GhosttyTerminalView(launch: launch, theme: palette.ghosttyTheme, startWhenSized: true, initialSize: hint)
         view.translatesAutoresizingMaskIntoConstraints = false
