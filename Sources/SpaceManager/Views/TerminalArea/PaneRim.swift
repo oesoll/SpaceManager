@@ -2,19 +2,12 @@ import SwiftUI
 import AppKit
 
 /// 패널 카드의 테두리. 평소에는 머리카락 선, 포커스된 패널은 옅은 분홍 위로 빛 한 줄기가 천천히 돈다
-/// (SEOL 10/31: "그라데이션으로 색 테두리가 윙윙 돌도록, 몰입이 될 정도로만"). 포커스가 옮겨 가면
-/// 색이 바로 바뀌지 않고 페이드로 넘어간다.
-///
-/// 회전도 페이드도 Core Animation에 맡겨 렌더 서버에서 돈다. 처음엔 페이드를 SwiftUI 애니메이션으로
-/// 걸었는데, SwiftUI는 매 프레임 메인 스레드에서 값을 밀어 넣는다. 포커스가 바뀌는 바로 그 순간 메인
-/// 스레드는 두 터미널의 포커스를 바꾸고 화면을 다시 계산하느라 바빠서, 0.15초짜리 페이드가 몇 장면으로
-/// 끊겼다(SEOL 10/31 "페이드 인 아웃 애니메이션의 프레임이 조금 낮은 느낌"). 렌더 서버의 애니메이션은
-/// 메인 스레드가 바빠도 화면 주사율대로 돈다.
+/// (SEOL 10/31: "그라데이션으로 색 테두리가 윙윙 돌도록, 몰입이 될 정도로만"). 포커스가 바뀌면
+/// 현재 밝기에서 짧게 페이드한다. 입력 자체는 페이드가 끝날 때까지 기다리지 않는다.
 ///
 /// 도는 그라데이션은 카드만 한 층이라 창 서버가 매 프레임 카드 전체를 다시 합성한다. 120Hz로 두 창이
 /// 돌자 WindowServer가 35% 안팎을 계속 썼다(10/31 실측). 그래서 회전만 초당 30번으로 묶고(20번은
-/// 빛줄기가 끊겨 보였다), 지금 앞에 있는 창의 포커스된 카드만 돌린다. 페이드는 묶지 않는다 — 0.2초뿐이다.
-/// 동작 줄이기를 켜면 돌지 않고 옅은 분홍 테두리만 남는다(페이드는 남긴다).
+/// 빛줄기가 끊겨 보였다), 지금 앞에 있는 창의 포커스된 카드만 돌린다. 동작 줄이기를 켜면 회전하지 않는다.
 struct PaneRim: View {
     let isFocused: Bool
     var radius: CGFloat = TabPanesView.radius
@@ -55,7 +48,7 @@ private struct RimRepresentable: NSViewRepresentable {
         view.radius = radius
         view.cuts = cuts
         view.moves = moves
-        view.setFocused(isFocused, animated: true)
+        view.setFocused(isFocused)
     }
 }
 
@@ -73,9 +66,8 @@ final class PaneRimView: NSView {
     /// 한 바퀴. 눈에 걸리지 않고 곁눈에 흐름만 느껴질 만큼 느리게.
     static let period: CFTimeInterval = 8
     static let lineWidth: CGFloat = 1.5
-    /// 들어올 때는 조금 빠르게, 나갈 때는 조금 느리게 — 눈은 새로 켜진 쪽을 먼저 찾는다.
-    static let fadeIn: CFTimeInterval = 0.18
-    static let fadeOut: CFTimeInterval = 0.24
+    static let fadeIn: CFTimeInterval = 0.12
+    static let fadeOut: CFTimeInterval = 0.15
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -147,27 +139,22 @@ final class PaneRimView: NSView {
         }
     }
 
-    func setFocused(_ focused: Bool, animated: Bool) {
+    func setFocused(_ focused: Bool, animated: Bool = true) {
         guard focused != isFocused || glow.opacity != (focused ? 1 : 0) else { return }
         isFocused = focused
-        let duration = focused ? Self.fadeIn : Self.fadeOut
-        fade(glow, to: focused ? 1 : 0, duration: animated ? duration : 0)
-        fade(hairline, to: focused ? 0 : 1, duration: animated ? duration : 0)
+        let target: Float = focused ? 1 : 0
+        let from = glow.presentation()?.opacity ?? glow.opacity
+        glow.removeAnimation(forKey: "fade")
+        glow.opacity = target
+        if animated, window != nil, from != target {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = from
+            fade.toValue = target
+            fade.duration = (focused ? Self.fadeIn : Self.fadeOut) * Double(abs(target - from))
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            glow.add(fade, forKey: "fade")
+        }
         refreshSpin()
-    }
-
-    /// 지금 보이는 값에서 출발한다 — 빠르게 오가며 포커스가 바뀌어도 튀지 않는다.
-    private func fade(_ layer: CALayer, to value: Float, duration: CFTimeInterval) {
-        let from = layer.presentation()?.opacity ?? layer.opacity
-        layer.removeAnimation(forKey: "fade")
-        layer.opacity = value
-        guard duration > 0, window != nil, from != value else { return }
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = from
-        fade.toValue = value
-        fade.duration = duration * Double(abs(value - from))
-        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        layer.add(fade, forKey: "fade")
     }
 
     override func viewDidMoveToWindow() {
@@ -182,8 +169,7 @@ final class PaneRimView: NSView {
     private var windowObservers: [NSObjectProtocol] = []
 
     /// 포커스가 없거나, 이 창이 앞에 있지 않으면(다른 창·다른 앱을 보는 중) 멈춘다 — 보지 않는 곳에서
-    /// 창 서버를 쓰지 않게. 멈출 때는 그 자리에 세우고 다시 돌 때는 거기서 잇는다. 처음 자리로 되돌리면
-    /// 페이드 아웃하는 동안 빛줄기가 한 번 튄다.
+    /// 창 서버를 쓰지 않게. 멈출 때는 그 자리에 세우고 다시 돌 때는 거기서 잇는다.
     private func refreshSpin() {
         let running = gradient.animation(forKey: "spin") != nil
         let shouldRun = isFocused && moves && window?.isKeyWindow == true && NSApp.isActive
@@ -299,7 +285,7 @@ final class FadingFillView: NSView {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = from
         fade.toValue = target
-        fade.duration = (on ? PaneRimView.fadeIn : PaneRimView.fadeOut) * Double(abs(target - from))
+        fade.duration = (on ? 0.18 : 0.24) * Double(abs(target - from))
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         fill.add(fade, forKey: "fade")
     }

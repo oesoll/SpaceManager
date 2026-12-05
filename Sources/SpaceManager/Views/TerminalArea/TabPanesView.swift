@@ -8,6 +8,28 @@ enum TabPanesView {
     static let space = "TabPanes"
 }
 
+/// 같은 카드에 잠깐 머문 경우에만 입력 대상을 바꾼다. 지나가거나 카드가 숨으면 취소한다.
+final class PaneHoverIntent {
+    private var pending: DispatchWorkItem?
+
+    func update(inside: Bool, focus: (() -> Void)?) {
+        cancel()
+        guard inside, let focus else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pending = nil
+            focus()
+        }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25), execute: work)
+    }
+
+    func cancel() {
+        pending?.cancel()
+        pending = nil
+    }
+}
+
 /// 패널 하나 = 카드 하나. 터미널이 카드 위 끝까지 차고, 이름표는 우상단에 떠 있는 작은 캡슐이다(SEOL 11/15).
 /// 예전에는 카드 윗머리 한 줄을 이름표가 통째로 썼다.
 ///
@@ -39,7 +61,7 @@ private struct PaneCard: View {
     var isLifted = false
     /// 끌던 카드를 여기 놓으면 자리를 바꾼다.
     var isDropTarget = false
-    @State private var hoverWork: DispatchWorkItem?
+    @State private var hoverIntent = PaneHoverIntent()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static let grabHeight: CGFloat = 8
@@ -82,13 +104,9 @@ private struct PaneCard: View {
             .animation(.easeOut(duration: 0.12), value: isDropTarget)
             // 포인터가 잠깐 머물면 그 패널로 포커스가 옮겨 간다(SEOL 10/31). 지나가기만 하면 옮기지 않는다 —
             // 여러 패널을 가로질러 갈 때마다 키 입력 대상이 바뀌면 오히려 헷갈린다.
-            .onHover { inside in
-                hoverWork?.cancel()
-                guard inside, let onHoverFocus else { return }
-                let work = DispatchWorkItem(block: onHoverFocus)
-                hoverWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
-            }
+            .onHover { hoverIntent.update(inside: $0, focus: onHoverFocus) }
+            .onChange(of: onHoverFocus != nil) { _, enabled in if !enabled { hoverIntent.cancel() } }
+            .onDisappear { hoverIntent.cancel() }
     }
 
     /// 이름표·손잡이의 우클릭 메뉴.
