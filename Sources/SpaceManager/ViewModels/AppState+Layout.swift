@@ -1,6 +1,12 @@
 import AppKit
 import Foundation
 
+/// A real tab whose preset picker is requested. Its tab can arrive on the layout watch after this receipt.
+struct LayoutPresetDestination: Equatable {
+    let workspaceKey: String
+    let tabID: String
+}
+
 /// 배치 데이터(`WorkspaceLayout`)가 있는 워크스페이스를 그리고 바꾸는 쪽.
 ///
 /// 원본은 세션 층의 파일이고 앱은 그것을 그린다. 바꿀 때는 언제나 `sm-session` 명령을 부른다 —
@@ -22,6 +28,9 @@ final class LayoutInteraction: ObservableObject {
     /// 새 탭을 고르는 중인 워크스페이스(키). 탭 전체가 고르는 상자가 된다.
     @Published var pendingTab: String?
     var pendingContext: AgentPickerContext?
+    @Published var pendingLayoutPreset: LayoutPresetDestination?
+    @Published var isOpeningPresetTab = false
+    @Published var presetTabError: String?
     /// 방금 누른 패널. 명령이 파일에 닿기 전까지 이것을 포커스로 그린다.
     @Published var focusOverrides: [String: String] = [:]
     /// 방금 고른 탭. 마찬가지로 파일이 따라잡을 때까지.
@@ -210,7 +219,9 @@ extension AppState {
                           on queue: DispatchQueue = .global(qos: .userInitiated),
                           completion: ((Result<Data, SessionLayer.Failure>) -> Void)? = nil) {
         let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
-        SessionLayer.run(arguments + ["--ws", key, "--json"], on: queue) { result in
+        let command = SessionLayer.layoutArguments(arguments, key: key, host: layout.host,
+                                                   localHost: PeerDirectory.shared.localHostName)
+        SessionLayer.run(command, on: queue) { result in
             if case .failure(let failure) = result {
                 NSLog("sm-session %@ failed: %@", arguments.joined(separator: " "), failure.message)
             }
@@ -354,26 +365,21 @@ extension AppState {
     // MARK: - 새 자리(고르는 상자)
 
     /// ⌘D: 포커스된 패널 옆에 자리를 만들고 상자를 띄운다. 고르기 전에는 데이터에 쓰지 않는다.
-    func beginLayoutSplit(_ axis: PaneAxis, in layout: WorkspaceLayout) {
-        guard let workspace = selectedWorkspace, let tab = displayedTab(of: layout) else { return }
-        let target = layoutInteraction.focusOverrides[layoutKey(for: workspace)].flatMap { tab.root.paneIDs.contains($0) ? $0 : nil }
+    func beginLayoutSplit(_ axis: PaneAxis, in layout: WorkspaceLayout, beside pane: String? = nil) {
+        let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+        guard let workspace = selectedWorkspace, layoutKey(for: workspace) == key,
+              let tab = displayedTab(of: layout), layoutInteraction.pendingContext?.isLaunching != true,
+              !layoutInteraction.isOpeningPresetTab,
+              layoutInteraction.pendingLayoutPreset != .init(workspaceKey: key, tabID: tab.id) else { return }
+        let target = pane ?? tab.zoom ?? layoutInteraction.focusOverrides[key].flatMap { tab.root.paneIDs.contains($0) ? $0 : nil }
             ?? tab.focus ?? tab.root.paneIDs.first
-        guard let target else { return }
-        let context = AgentPickerContext(claudeModels: AgentModelCatalog.claudeFallback(), codexModels: AgentModelCatalog.codex())
+        guard let target, tab.root.paneIDs.contains(target) else { return }
+        let context = makeLaunchPicker(for: workspace)
         layoutInteraction.pendingContext = context
-        layoutInteraction.pending = .init(workspaceKey: LayoutDirectory.key(workspace: layout.workspace, host: layout.host),
+        layoutInteraction.pendingTab = nil
+        layoutInteraction.pending = .init(workspaceKey: key,
                                           tabID: tab.id, beside: target, dir: axis == .horizontal ? .row : .col,
                                           paneID: "pending-" + UUID().uuidString)
-        let host = sessionHost(for: workspace)
-        let workspaceName = layout.workspace
-        DispatchQueue.global(qos: .userInitiated).async {
-            let claude = AgentModelCatalog.claude()
-            let sessions = SessionLayer.backgroundSessions(workspace: workspaceName, host: host)
-            DispatchQueue.main.async {
-                if !claude.isEmpty { context.claudeModels = claude }
-                context.backgroundSessions = sessions
-            }
-        }
     }
 
     func cancelLayoutSplit() {
@@ -384,59 +390,91 @@ extension AppState {
 
     // MARK: - 탭
 
-    /// 새 탭(+ / ⌘T): 탭 자리를 만들고 고르는 상자를 띄운다. 고르기 전에는 데이터에 쓰지 않는다.
+    /// ⌘T: 고르기 전에는 데이터에 쓰지 않는다.
     func beginLayoutNewTab(in layout: WorkspaceLayout) {
-        guard let workspace = selectedWorkspace else { return }
+        guard let workspace = selectedWorkspace, layoutInteraction.pendingContext?.isLaunching != true,
+              !layoutInteraction.isOpeningPresetTab else { return }
         layoutInteraction.pending = nil
-        let context = AgentPickerContext(claudeModels: AgentModelCatalog.claudeFallback(), codexModels: AgentModelCatalog.codex())
-        layoutInteraction.pendingContext = context
+        layoutInteraction.pendingContext = makeLaunchPicker(for: workspace)
         layoutInteraction.pendingTab = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
-        loadPickerLists(context, workspace: layout.workspace, host: sessionHost(for: workspace))
     }
 
-    private func loadPickerLists(_ context: AgentPickerContext, workspace: String, host: String?) {
+    /// Holding + creates a real, focused shell tab before handing it to the preset picker.
+    func openLayoutPresetTab(in layout: WorkspaceLayout) {
+        let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+        guard let workspace = selectedWorkspace, layoutKey(for: workspace) == key,
+              !layoutInteraction.isOpeningPresetTab, layoutInteraction.pendingLayoutPreset == nil,
+              layoutInteraction.pendingContext?.isLaunching != true else { return }
+        cancelLayoutSplit()
+        layoutInteraction.isOpeningPresetTab = true
+        runLayoutCommand(LayoutTerminalLaunch.shell.arguments(at: .tab, cwd: layout.cwd), layout: layout) { [weak self] result in
+            guard let self else { return }
+            self.layoutInteraction.isOpeningPresetTab = false
+            switch result {
+            case .success(let data):
+                struct Reply: Decodable { let tab: String }
+                guard let reply = try? JSONDecoder().decode(Reply.self, from: data) else {
+                    self.layoutInteraction.presetTabError = "세션 층에서 새 탭의 위치를 받지 못했습니다."
+                    return
+                }
+                self.layoutInteraction.activeTabOverrides[key] = reply.tab
+                self.layoutInteraction.pendingLayoutPreset = .init(workspaceKey: key, tabID: reply.tab)
+            case .failure(let failure):
+                self.layoutInteraction.presetTabError = failure.message
+            }
+        }
+    }
+
+    /// Only dismiss the request for this tab. Do not close or change any panes.
+    func dismissLayoutPreset(_ destination: LayoutPresetDestination) {
+        if layoutInteraction.pendingLayoutPreset == destination { layoutInteraction.pendingLayoutPreset = nil }
+    }
+
+    private func makeLaunchPicker(for workspace: Workspace) -> AgentPickerContext {
+        let context = AgentPickerContext(claudeModels: AgentModelCatalog.claudeFallback(), codexModels: AgentModelCatalog.codex())
+        let host = sessionHost(for: workspace)
+        let name = workspace.effectiveLayoutName
         DispatchQueue.global(qos: .userInitiated).async {
             let claude = AgentModelCatalog.claude()
-            let sessions = SessionLayer.backgroundSessions(workspace: workspace, host: host)
+            let sessions = SessionLayer.backgroundSessions(workspace: name, host: host)
             DispatchQueue.main.async {
                 if !claude.isEmpty { context.claudeModels = claude }
                 context.backgroundSessions = sessions
             }
         }
+        return context
     }
 
-    /// 새 탭 상자에서 "열기": 탭과 에이전트를 한 번에(`tab new --spawn`). 실패하면 세션 층이 탭도 지운다.
-    func launchInNewTab(_ spec: AgentLaunchSpec, layout: WorkspaceLayout) {
-        guard let context = layoutInteraction.pendingContext else { return }
+    func launchTerminal(_ launch: LayoutTerminalLaunch, in layout: WorkspaceLayout, context: AgentPickerContext) {
+        let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+        guard layoutInteraction.pendingContext === context, !context.isLaunching else { return }
+        let placement: LayoutTerminalLaunch.Placement
+        if layoutInteraction.pendingTab == key {
+            placement = .tab
+        } else if let pending = layoutInteraction.pending, pending.workspaceKey == key {
+            placement = .split(beside: pending.beside, direction: pending.dir)
+        } else {
+            return
+        }
         context.isLaunching = true
         context.error = nil
-        AgentPickerDefaults(engine: spec.engine, modelID: spec.modelID, effort: spec.effort).save()
-        let engineArgs = Array(SessionLayer.spawnArguments(spec, pane: nil, workingDirectory: layout.cwd).drop(while: { $0 != "--" }))
-        runLayoutCommand(["tab", "new", "--focus", "--spawn", spec.name, "--kind", spec.engine.rawValue] + engineArgs, layout: layout) { result in
-            self.finishNewTab(result, layout: layout, context: context)
+        if case .harness(let spec) = launch {
+            AgentPickerDefaults(engine: spec.engine, modelID: spec.modelID, effort: spec.effort).save()
         }
-    }
-
-    func bringIntoNewTab(_ session: AgentPickerSession, layout: WorkspaceLayout) {
-        guard let context = layoutInteraction.pendingContext else { return }
-        context.isLaunching = true
-        context.error = nil
-        runLayoutCommand(["tab", "new", "--focus", "--attach", session.name], layout: layout) { result in
-            self.finishNewTab(result, layout: layout, context: context)
-        }
-    }
-
-    private func finishNewTab(_ result: Result<Data, SessionLayer.Failure>, layout: WorkspaceLayout, context: AgentPickerContext) {
-        switch result {
-        case .success(let data):
-            struct Reply: Decodable { let tab: String }
-            if let reply = try? JSONDecoder().decode(Reply.self, from: data) {
-                layoutInteraction.activeTabOverrides[LayoutDirectory.key(workspace: layout.workspace, host: layout.host)] = reply.tab
+        runLayoutCommand(launch.arguments(at: placement, cwd: layout.cwd), layout: layout) { [weak self] result in
+            guard let self, self.layoutInteraction.pendingContext === context else { return }
+            switch result {
+            case .success(let data):
+                struct Reply: Decodable { let tab: String?; let pane: String }
+                if let reply = try? JSONDecoder().decode(Reply.self, from: data) {
+                    if let tab = reply.tab { self.layoutInteraction.activeTabOverrides[key] = tab }
+                    self.layoutInteraction.focusOverrides[key] = reply.pane
+                }
+                self.cancelLayoutSplit()
+            case .failure(let failure):
+                context.isLaunching = false
+                context.error = failure.message
             }
-            cancelLayoutSplit()
-        case .failure(let failure):
-            context.isLaunching = false
-            context.error = failure.message
         }
     }
 
@@ -503,52 +541,6 @@ extension AppState {
               let index = layout.tabs.firstIndex(where: { $0.id == current.id }) else { return }
         let next = (index + (forward ? 1 : layout.tabs.count - 1)) % layout.tabs.count
         selectLayoutTab(layout.tabs[next].id, in: layout)
-    }
-
-    /// 상자에서 "열기": 그 자리에 에이전트를 띄우는 split 하나. 세션 층이 배치와 세션을 함께 만든다.
-    func launchInLayout(_ spec: AgentLaunchSpec, layout: WorkspaceLayout) {
-        guard let pending = layoutInteraction.pending, let context = layoutInteraction.pendingContext else { return }
-        context.isLaunching = true
-        context.error = nil
-        AgentPickerDefaults(engine: spec.engine, modelID: spec.modelID, effort: spec.effort).save()
-        let spawn = SessionLayer.spawnArguments(spec, pane: nil, workingDirectory: layout.cwd)
-        let engineArgs = Array(spawn.drop(while: { $0 != "--" }))
-        let args = ["split", pending.beside, pending.dir == .row ? "--right" : "--down", "--focus",
-                    "--spawn", spec.name, "--kind", spec.engine.rawValue]
-        runLayoutCommand(args + engineArgs, layout: layout) { result in
-            self.finishPending(result, context: context)
-        }
-    }
-
-    /// 상자에서 "가져오기": 뒤에서 돌던(또는 끝난) 세션을 그 자리로. 끝난 세션은 세션 층이 되살린다.
-    func bringIntoLayout(_ session: AgentPickerSession, layout: WorkspaceLayout) {
-        guard let pending = layoutInteraction.pending, let context = layoutInteraction.pendingContext else { return }
-        context.isLaunching = true
-        context.error = nil
-        runLayoutCommand(["split", pending.beside, pending.dir == .row ? "--right" : "--down", "--focus", "--attach", session.name],
-                         layout: layout) { result in
-            self.finishPending(result, context: context)
-        }
-    }
-
-    private func finishPending(_ result: Result<Data, SessionLayer.Failure>, context: AgentPickerContext) {
-        switch result {
-        case .success(let data):
-            // 새 패널에 포커스를 둔다.
-            if let reply = try? JSONDecoder().decode(SplitReply.self, from: data),
-               let key = layoutInteraction.pending?.workspaceKey {
-                layoutInteraction.focusOverrides[key] = reply.pane
-            }
-            layoutInteraction.pending = nil
-            layoutInteraction.pendingContext = nil
-        case .failure(let failure):
-            context.isLaunching = false
-            context.error = failure.message
-        }
-    }
-
-    private struct SplitReply: Decodable {
-        let pane: String
     }
 
     /// 배치에 있는 모든 패널의 터미널만 남긴다.

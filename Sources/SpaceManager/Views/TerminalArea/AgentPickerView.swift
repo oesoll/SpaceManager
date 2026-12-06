@@ -1,37 +1,37 @@
 import SwiftUI
 
-/// 새 패널에 무엇을 열지 고른다. tmux에서는 패널을 만들면 빈 명령줄이 떴지만, sm에서는 패널이 곧
-/// 에이전트다(SEOL 10/31). 그래서 상자는 새 패널 안에 뜬다 — 고른 에이전트가 바로 그 자리에서 열린다.
-/// 확정하기 전에는 배치 데이터를 건드리지 않는다. Esc면 패널이 흔적 없이 사라진다.
-///
-/// 두 갈래다. 위는 새로 열기(엔진·모델·effort·이름), 아래는 이 워크스페이스에서 화면 없이 도는
-/// 세션을 이 패널로 가져오기. 이름이 곧 세션이라, 끝난 세션을 고르면 그 대화가 되살아난다.
+/// 확정하기 전에는 배치를 쓰지 않는다. 새 자리에서 셸, 하니스, 또는 기존 세션을 연다.
 struct AgentPickerView: View {
-    let workspace: String
+    let destination: String
+    let shellDirectory: String
+    let harnessDirectory: String
     @ObservedObject var context: AgentPickerContext
     /// 이름 기본값을 만든다(엔진마다 다르다). 이미 있는 이름과 겹치지 않게 부르는 쪽이 번호를 붙인다.
     let suggestName: (AgentEngine) -> String
-    let onOpen: (AgentLaunchSpec) -> Void
-    let onBring: (AgentPickerSession) -> Void
+    let onLaunch: (LayoutTerminalLaunch) -> Void
     let onCancel: () -> Void
 
     @State private var engine: AgentEngine
+    @State private var showsShell = false
     @State private var modelID: String
     @State private var effort: AgentEffort
     @State private var name: String
     @State private var nameEdited = false
     @FocusState private var nameFocused: Bool
+    @Namespace private var modeNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(workspace: String, context: AgentPickerContext, initial: AgentPickerDefaults,
+    init(destination: String, shellDirectory: String, harnessDirectory: String,
+         context: AgentPickerContext, initial: AgentPickerDefaults,
          suggestName: @escaping (AgentEngine) -> String,
-         onOpen: @escaping (AgentLaunchSpec) -> Void,
-         onBring: @escaping (AgentPickerSession) -> Void,
+         onLaunch: @escaping (LayoutTerminalLaunch) -> Void,
          onCancel: @escaping () -> Void) {
-        self.workspace = workspace
+        self.destination = destination
+        self.shellDirectory = shellDirectory
+        self.harnessDirectory = harnessDirectory
         self.context = context
         self.suggestName = suggestName
-        self.onOpen = onOpen
-        self.onBring = onBring
+        self.onLaunch = onLaunch
         self.onCancel = onCancel
         _engine = State(initialValue: initial.engine)
         _modelID = State(initialValue: initial.modelID)
@@ -39,37 +39,188 @@ struct AgentPickerView: View {
         _name = State(initialValue: suggestName(initial.engine))
     }
 
+    private enum Mode: Hashable {
+        case shell
+        case engine(AgentEngine)
+    }
+
+    private var selectedMode: Mode { showsShell ? .shell : .engine(engine) }
+    private var activeDirectory: String { showsShell ? shellDirectory : harnessDirectory }
     private var models: [AgentModelChoice] { engine == .claude ? context.claudeModels : context.codexModels }
     private var model: AgentModelChoice? { models.first { $0.id == modelID } ?? models.first }
     private var trimmedName: String { name.trimmingCharacters(in: .whitespaces) }
+    private var canOpen: Bool { showsShell || (!trimmedName.isEmpty && model != nil) }
+    private var switchAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.28, dampingFraction: 1.0)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("새 에이전트")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color(Chrome.textPrimary))
-                Text(workspace)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color(Chrome.textTertiary))
+            header
+            modeRail
+            modeBody
+                .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.3, dampingFraction: 1.0),
+                           value: selectedMode)
+
+            if !context.backgroundSessions.isEmpty {
+                backgroundSection
             }
 
-            HStack(spacing: 18) {
-                ForEach(AgentEngine.allCases) { candidate in
-                    EngineTab(title: candidate.title, isSelected: engine == candidate) { select(candidate) }
+            footer
+        }
+        .padding(24)
+        .frame(maxWidth: 420, alignment: .leading)
+        .onAppear { nameFocused = !showsShell }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("터미널 열기")
+                .font(.system(size: 15, weight: .semibold))
+                .tracking(-0.25)
+                .foregroundStyle(Color(Chrome.textPrimary))
+            Text(destination)
+                .font(.system(size: 12))
+                .foregroundStyle(Color(Chrome.textSecondary))
+            HStack(spacing: 5) {
+                Image(systemName: "folder")
+                    .font(.system(size: 10.5, weight: .medium))
+                Text(abbreviatedPath(activeDirectory))
+                    .font(.system(size: 11, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(Color(Chrome.textTertiary))
+            .padding(.top, 2)
+            .help(activeDirectory)
+        }
+    }
+
+    private var modeRail: some View {
+        HStack(spacing: 3) {
+            modeSegment(
+                id: .shell,
+                title: "셸",
+                isSelected: showsShell,
+                tint: nil
+            ) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 11, weight: .medium))
+            } action: {
+                withAnimation(switchAnimation) {
+                    showsShell = true
+                    nameFocused = false
                 }
             }
 
-            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 10) {
+            ForEach(AgentEngine.allCases) { candidate in
+                let isSelected = !showsShell && engine == candidate
+                modeSegment(
+                    id: .engine(candidate),
+                    title: candidate.title,
+                    isSelected: isSelected,
+                    tint: HarnessTint.foreground(for: candidate.rawValue)
+                ) {
+                    HarnessIcon(kind: candidate.rawValue)
+                        .frame(width: 12, height: 12)
+                } action: {
+                    withAnimation(switchAnimation) {
+                        showsShell = false
+                        select(candidate)
+                    }
+                }
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(Chrome.sidebar))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func modeSegment<Icon: View>(
+        id: Mode,
+        title: String,
+        isSelected: Bool,
+        tint: NSColor?,
+        @ViewBuilder icon: () -> Icon,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                icon()
+                    .foregroundStyle(Color(isSelected ? (tint ?? Chrome.textPrimary) : Chrome.textTertiary))
+                Text(title)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(Color(isSelected ? Chrome.textPrimary : Chrome.textSecondary))
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 28)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(Chrome.raised))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+                        )
+                        .matchedGeometryEffect(id: "mode-pill", in: modeNamespace)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle())
+    }
+
+    @ViewBuilder
+    private var modeBody: some View {
+        if showsShell {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color(Chrome.raised))
+                    Image(systemName: "terminal")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color(Chrome.textPrimary))
+                }
+                .frame(width: 30, height: 30)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(abbreviatedPath(shellDirectory))
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Color(Chrome.textPrimary))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("기본 셸이 이 폴더에서 열립니다")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color(Chrome.textSecondary))
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .background(cardSurface)
+            .overlay(cardRim)
+            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
+        } else {
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                 GridRow {
                     FieldLabel("모델")
-                    HStack(spacing: 14) {
+                    HStack(spacing: 12) {
                         PlainMenu(title: model?.name ?? "—") {
                             ForEach(models) { option in
                                 Button(option.name) { modelID = option.id; constrainEffort() }
                             }
                         }
-                        FieldLabel("effort")
+                        FieldLabel("Effort")
                         PlainMenu(title: effort.displayName) {
                             ForEach(model?.efforts ?? AgentEffort.allCases) { level in
                                 Button(level.displayName) { effort = level }
@@ -79,67 +230,111 @@ struct AgentPickerView: View {
                 }
                 GridRow {
                     FieldLabel("이름")
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         TextField("", text: $name)
+                            .accessibilityLabel("이름")
                             .textFieldStyle(.plain)
                             .font(.system(size: 13, design: .monospaced))
                             .foregroundStyle(Color(Chrome.textPrimary))
                             .focused($nameFocused)
                             .onChange(of: name) { _, value in nameEdited = value != suggestName(engine) }
                             .onSubmit(open)
-                        Rectangle().fill(Color(nameFocused ? Chrome.textTertiary : Chrome.hairline)).frame(height: 1)
+                        Rectangle()
+                            .fill(Color(nameFocused ? Chrome.accent.withAlphaComponent(0.75) : Chrome.hairline))
+                            .frame(height: nameFocused ? 1.5 : 1)
+                            .animation(.easeOut(duration: 0.14), value: nameFocused)
                     }
-                    .frame(width: 220)
+                    .frame(maxWidth: .infinity)
                 }
             }
+            .padding(14)
+            .background(cardSurface)
+            .overlay(cardRim)
+            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
+        }
+    }
 
-            if !context.backgroundSessions.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Rectangle().fill(Color(Chrome.hairline)).frame(height: 1).padding(.bottom, 10)
-                    Text("뒤에서 도는 세션 가져오기")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(Chrome.textSecondary))
-                        .padding(.bottom, 2)
-                    ForEach(context.backgroundSessions) { session in
-                        BackgroundSessionRow(session: session) { onBring(session) }
-                    }
+    private var backgroundSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Rectangle()
+                .fill(Color(Chrome.hairline))
+                .frame(height: 1)
+                .padding(.bottom, 6)
+            Text("뒤에서 도는 세션 가져오기")
+                .font(.system(size: 11, weight: .semibold))
+                .tracking(0.2)
+                .foregroundStyle(Color(Chrome.textSecondary))
+                .padding(.bottom, 2)
+            VStack(spacing: 2) {
+                ForEach(context.backgroundSessions) { session in
+                    BackgroundSessionRow(session: session) { onLaunch(.attach(session)) }
+                        .disabled(context.isLaunching)
                 }
-            }
-
-            HStack(spacing: 14) {
-                if let error = context.error {
-                    Text(error)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.reconnectAmber)
-                        .lineLimit(2)
-                } else if context.isLaunching {
-                    Text("띄우는 중…")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color(Chrome.textTertiary))
-                }
-                Spacer()
-                Button(action: onCancel) {
-                    Text("취소").font(.system(size: 12)).foregroundStyle(Color(Chrome.textSecondary))
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
-                Button(action: open) {
-                    Text("열기")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.white)
-                        .padding(.horizontal, 14)
-                        .frame(height: 26)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color(Chrome.accent).opacity(trimmedName.isEmpty ? 0.4 : 1)))
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.defaultAction)
-                .disabled(trimmedName.isEmpty || context.isLaunching)
             }
         }
-        .padding(22)
-        .frame(maxWidth: 400, alignment: .leading)
-        .onAppear { nameFocused = true }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            if let error = context.error {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.reconnectAmber)
+                    .lineLimit(2)
+            } else if context.isLaunching {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("띄우는 중…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color(Chrome.textTertiary))
+                }
+            }
+            Spacer()
+            Button(action: onCancel) {
+                Text("취소")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color(Chrome.textSecondary))
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleStyle())
+            .keyboardShortcut(.cancelAction)
+            .disabled(context.isLaunching)
+
+            Button(action: open) {
+                Text("열기")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 16)
+                    .frame(height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color(Chrome.accent).opacity(canOpen && !context.isLaunching ? 1 : 0.4))
+                    )
+            }
+            .buttonStyle(PressScaleStyle())
+            .keyboardShortcut(.defaultAction)
+            .disabled(!canOpen || context.isLaunching)
+        }
+        .padding(.top, 2)
+    }
+
+    private var cardSurface: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(Color(Chrome.sidebar))
+    }
+
+    private var cardRim: some View {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+    }
+
+    private func abbreviatedPath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
+        return path
     }
 
     private func select(_ candidate: AgentEngine) {
@@ -157,8 +352,12 @@ struct AgentPickerView: View {
     }
 
     private func open() {
-        guard !trimmedName.isEmpty, !context.isLaunching, let model else { return }
-        onOpen(AgentLaunchSpec(engine: engine, modelID: model.id, effort: effort, name: trimmedName))
+        guard canOpen, !context.isLaunching else { return }
+        if showsShell {
+            onLaunch(.shell)
+        } else if let model {
+            onLaunch(.harness(.init(engine: engine, modelID: model.id, effort: effort, name: trimmedName)))
+        }
     }
 }
 
@@ -230,63 +429,50 @@ struct AgentPickerDefaults: Codable, Equatable {
 
 // MARK: - 조각
 
-/// 엔진 탭. 고른 쪽은 글자가 진하고 밑줄이 분홍이다 — tmux 상태줄의 현재 창 표시(밑줄)와 같은 말이다.
-/// 글자까지 분홍으로 칠하면 상자 안의 분홍(포커스 테두리·열기 버튼)이 넷이 되어 어디가 행동인지 흐려진다.
-private struct EngineTab: View {
-    let title: String
-    let isSelected: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(Color(isSelected ? Chrome.textPrimary : Chrome.textSecondary))
-                Rectangle()
-                    .fill(Color(Chrome.accent))
-                    .frame(height: 2)
-                    .opacity(isSelected ? 1 : 0)
-            }
-            .fixedSize()
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
 private struct FieldLabel: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View {
         Text(text)
-            .font(.system(size: 12))
+            .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(Color(Chrome.textTertiary))
     }
 }
 
-/// 테두리 없는 메뉴. 값과 작은 화살표만.
+/// 둥근 알약 메뉴. 값과 작은 위아래 화살표만 담고, 누르는 순간 반응한다.
 private struct PlainMenu<Content: View>: View {
     let title: String
     @ViewBuilder let content: Content
+    @State private var isHovering = false
 
     var body: some View {
         Menu {
             content
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Text(title)
-                    .font(.system(size: 13))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(Color(Chrome.textPrimary))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(Color(Chrome.textTertiary))
             }
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(isHovering ? Chrome.hover : Chrome.raised))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+            )
         }
         .menuStyle(.button)
-        .buttonStyle(.plain)
+        .buttonStyle(PressScaleStyle())
         .menuIndicator(.hidden)
         .fixedSize()
+        .onHover { isHovering = $0 }
     }
 }
 
@@ -307,28 +493,28 @@ private struct BackgroundSessionRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
+                HarnessIcon(kind: session.engine.rawValue)
+                    .foregroundStyle(Color(HarnessTint.foreground(for: session.engine.rawValue)))
+                    .frame(width: 12, height: 12)
                 AgentStateMark(attention: session.status == .running ? session.attention : nil)
                 Text(session.name)
                     .font(.system(size: 12.5, design: .monospaced))
                     .foregroundStyle(Color(session.status == .running ? Chrome.textPrimary : Chrome.textSecondary))
                     .lineLimit(1)
-                Text(session.engine.title)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(Chrome.textTertiary))
                 Spacer(minLength: 8)
                 Text(statusText)
                     .font(.system(size: 11))
                     .foregroundStyle(Color(Chrome.textTertiary))
                     .lineLimit(1)
             }
-            .padding(.horizontal, 6)
-            .frame(height: 26)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(Color(isHovering ? Chrome.hover : .clear)))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScaleStyle())
         .onHover { isHovering = $0 }
     }
 }

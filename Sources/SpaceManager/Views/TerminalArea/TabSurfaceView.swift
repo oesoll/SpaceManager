@@ -71,9 +71,9 @@ private struct TabSurfaceContent: View {
             if layoutUndecided {
                 EmptyCard()
                     .transition(.identity)
-            } else if let layout = layoutTab?.0, interaction.pendingTab == LayoutDirectory.key(workspace: layout.workspace, host: layout.host) {
+            } else if let (layout, _, workspace) = layoutTab, interaction.pendingTab == appState.layoutKey(for: workspace) {
                 // 새 탭: 탭 전체가 고르는 상자 하나다.
-                PickerCardStandalone { newTabPicker(layout: layout) }
+                PickerCardStandalone { terminalPicker(layout: layout, workspace: workspace, placement: "새 탭") }
                     .transition(.identity)
             } else if let (layout, tab, workspace) = layoutTab {
                 // 한 번 본 탭은 떼지 않고 겹쳐 둔다. 탭마다 새로 지으면 전환할 때마다 메인 스레드가 40–70ms
@@ -93,10 +93,25 @@ private struct TabSurfaceContent: View {
                         // 숨은 탭은 탭 막대에서 놓인 쪽(지금 탭의 오른쪽이면 오른쪽)으로 살짝 비켜 있다. 고르면 그
                         // 자리에서 가운데로 들어오고, 떠나는 탭은 반대쪽으로 밀리며 흐려진다.
                         let side = CGFloat(((order.firstIndex(of: each.id) ?? 0) - shownIndex).signum())
-                        LayoutTabView(layout: layout, tab: each, workspace: workspace, interaction: interaction,
-                                      directory: directory, picker: { pending in
-                            AnyView(layoutPicker(pending, layout: layout))
-                        }, isShown: shown)
+                        Group {
+                            let target = LayoutPresetDestination(workspaceKey: layoutKey, tabID: each.id)
+                            if interaction.pendingLayoutPreset == target {
+                                AreaCard {
+                                    TeamPresetPicker(ws: target.workspaceKey, tabID: target.tabID,
+                                                     workingDirectory: workspace.isRemote ? nil : URL(fileURLWithPath: layout.cwd)) {
+                                        appState.dismissLayoutPreset(target)
+                                    }
+                                    .disabled(!shown)
+                                    .allowsHitTesting(shown)
+                                }
+                            } else {
+                                LayoutTabView(layout: layout, tab: each, workspace: workspace, interaction: interaction,
+                                              directory: directory, picker: { pending in
+                                    AnyView(terminalPicker(layout: layout, workspace: workspace,
+                                                           placement: pending.dir == .row ? "오른쪽 분할" : "아래쪽 분할"))
+                                }, isShown: shown)
+                            }
+                        }
                         .offset(x: shown || reduceMotion ? 0 : side * Self.tabSlide)
                         .opacity(shown ? 1 : 0)
                         .allowsHitTesting(shown)
@@ -131,6 +146,14 @@ private struct TabSurfaceContent: View {
             }
         }
         .animation(switchAnimation, value: appState.selectedWorkspace?.id)
+        .alert("프리셋용 탭을 열지 못했습니다", isPresented: Binding(
+            get: { interaction.presetTabError != nil },
+            set: { if !$0 { interaction.presetTabError = nil } }
+        )) {
+            Button("닫기", role: .cancel) { interaction.presetTabError = nil }
+        } message: {
+            Text(interaction.presetTabError ?? "")
+        }
         .onChange(of: appState.selectedWorkspace?.id) { _, _ in
             lastWorkspaceIndex = workspaceIndex
             if let layout = layoutTab?.0 { appState.settleLayoutOverrides(layout) }
@@ -165,8 +188,14 @@ private struct TabSurfaceContent: View {
         .onChange(of: displayedTabKey) { _, _ in
             appState.resumeDisplayedLayoutTerminals()
         }
-        .onChange(of: layouts.layouts) { _, _ in
+        .onChange(of: layouts.layouts) { previous, current in
             appState.pruneLayoutTerminals()
+            if let target = interaction.pendingLayoutPreset,
+               previous[target.workspaceKey]?.tabs.contains(where: { $0.id == target.tabID }) == true,
+               let updated = current[target.workspaceKey],
+               !updated.tabs.contains(where: { $0.id == target.tabID }) {
+                appState.dismissLayoutPreset(target)
+            }
             // 파일이 따라잡았으면 화면 쪽 임시 상태를 걷는다.
             if let layout = layoutTab?.0 { appState.settleLayoutOverrides(layout) }
         }
@@ -175,39 +204,22 @@ private struct TabSurfaceContent: View {
 
 extension TabSurfaceContent {
     @ViewBuilder
-    fileprivate func newTabPicker(layout: WorkspaceLayout) -> some View {
+    fileprivate func terminalPicker(layout: WorkspaceLayout, workspace: Workspace, placement: String) -> some View {
         if let context = interaction.pendingContext {
             let taken = Set(directory.agents.map(\.name)).union(context.backgroundSessions.map(\.name))
                 .union(layout.panes.values.compactMap(\.session))
             AgentPickerView(
-                workspace: appState.selectedWorkspace?.name ?? layout.workspace,
+                destination: "\(workspace.name) · \(layout.host) · \(placement)",
+                shellDirectory: workspace.isRemote ? workspace.remoteDirectoryPath : workspace.rootPath,
+                harnessDirectory: layout.cwd,
                 context: context,
                 initial: AgentPickerDefaults.load(fallback: .init(engine: .claude,
                                                                   modelID: context.claudeModels.first?.id ?? "",
                                                                   effort: .high)),
                 suggestName: { appState.suggestedAgentName(for: $0, taken: taken) },
-                onOpen: { appState.launchInNewTab($0, layout: layout) },
-                onBring: { appState.bringIntoNewTab($0, layout: layout) },
+                onLaunch: { appState.launchTerminal($0, in: layout, context: context) },
                 onCancel: { appState.cancelLayoutSplit() })
-        }
-    }
-
-    /// 배치 탭의 고르는 상자. 확정하면 세션 층의 split 하나로 배치와 세션이 함께 생긴다.
-    @ViewBuilder
-    fileprivate func layoutPicker(_ pending: LayoutInteraction.Pending, layout: WorkspaceLayout) -> some View {
-        if let context = interaction.pendingContext {
-            let taken = Set(directory.agents.map(\.name)).union(context.backgroundSessions.map(\.name))
-                .union(layout.panes.values.compactMap(\.session))
-            AgentPickerView(
-                workspace: appState.selectedWorkspace?.name ?? layout.workspace,
-                context: context,
-                initial: AgentPickerDefaults.load(fallback: .init(engine: .claude,
-                                                                  modelID: context.claudeModels.first?.id ?? "",
-                                                                  effort: .high)),
-                suggestName: { appState.suggestedAgentName(for: $0, taken: taken) },
-                onOpen: { appState.launchInLayout($0, layout: layout) },
-                onBring: { appState.bringIntoLayout($0, layout: layout) },
-                onCancel: { appState.cancelLayoutSplit() })
+            .id(ObjectIdentifier(context))
         }
     }
 }
@@ -340,6 +352,10 @@ struct TabStripBar: View {
         let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
         let picking = interaction.pendingTab == key
         let active = picking ? nil : appState.displayedTab(of: layout)?.id
+        let editingPreset = active.map { interaction.pendingLayoutPreset == .init(workspaceKey: key, tabID: $0) } ?? false
+        let addingPane = active.map {
+            interaction.pending?.workspaceKey == key && interaction.pending?.tabID == $0
+        } ?? false
         var items = layout.tabs.map { tab in
             WorkspaceTabStrip.Item(id: tab.id, name: tab.name, isActive: tab.id == active,
                                    attention: appState.layoutRollup(tab: tab, in: layout, directory: peers),
@@ -364,7 +380,17 @@ struct TabStripBar: View {
                       let pane = appState.movableToFine(tab: tab, in: layout) else { return }
                 appState.moveLayoutPaneToFine(pane, in: layout)
             },
-            onNew: { appState.beginLayoutNewTab(in: layout) },
+            onAddPane: {
+                if addingPane {
+                    appState.cancelLayoutSplit()
+                } else {
+                    appState.beginLayoutSplit(.horizontal, in: layout)
+                }
+            },
+            onNewPresetTab: { appState.openLayoutPresetTab(in: layout) },
+            isAddingPane: addingPane,
+            canAddPane: !editingPreset && !interaction.isOpeningPresetTab,
+            canOpenPresetTab: interaction.pendingLayoutPreset == nil && !interaction.isOpeningPresetTab,
             maxWidth: maxWidth)
     }
 }

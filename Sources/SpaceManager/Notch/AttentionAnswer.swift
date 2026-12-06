@@ -107,12 +107,13 @@ extension AttentionItem {
 /// 같은 것을 쓰고 색만 다르다.
 struct AnswerComposer: View {
     struct Palette {
-        let text: Color, secondary: Color, field: Color, chip: Color, send: Color, sendText: Color
+        let text: Color, secondary: Color, field: Color, fieldBorder: Color, chip: Color, send: Color, sendText: Color
         static let notch = Palette(text: .white, secondary: .white.opacity(0.5), field: .white.opacity(0.09),
-                                   chip: .white.opacity(0.13), send: .white, sendText: .black)
+                                   fieldBorder: .white.opacity(0.10), chip: .white.opacity(0.13),
+                                   send: .white, sendText: .black)
         static let chrome = Palette(text: Color(Chrome.textPrimary), secondary: Color(Chrome.textTertiary),
-                                    field: Color(Chrome.pane), chip: Color(Chrome.selection),
-                                    send: Color(Chrome.accent), sendText: .white)
+                                    field: Color(Chrome.pane), fieldBorder: Color(Chrome.hairline),
+                                    chip: Color(Chrome.selection), send: Color(Chrome.accent), sendText: .white)
     }
 
     static let chipHeight: CGFloat = 26
@@ -148,7 +149,7 @@ struct AnswerComposer: View {
                                     .background(Capsule().fill(palette.chip))
                                     .contentShape(Capsule())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PressScaleStyle())
                             .disabled(sending)
                             .help("\(choice)(으)로 답하기")
                         }
@@ -168,6 +169,7 @@ struct AnswerComposer: View {
                     .padding(.horizontal, 10)
                     .frame(height: Self.fieldHeight)
                     .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.field))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.fieldBorder, lineWidth: 1))
                 Button(action: submit) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 11.5, weight: .bold))
@@ -176,7 +178,7 @@ struct AnswerComposer: View {
                         .background(Circle().fill(palette.send.opacity(trimmed.isEmpty || sending ? 0.35 : 1)))
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressScaleStyle())
                 .disabled(trimmed.isEmpty || sending)
                 .help("보내기 (↩)")
                 .accessibilityLabel("답 보내기")
@@ -188,7 +190,7 @@ struct AnswerComposer: View {
                             .frame(width: 22, height: 24)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleStyle())
                     .help("이 에이전트 칸 열기")
                     .accessibilityLabel("에이전트 칸 열기")
                 }

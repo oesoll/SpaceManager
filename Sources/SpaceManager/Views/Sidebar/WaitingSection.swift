@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// 사이드바 맨 위 "내 차례": SEOL의 답이나 손을 기다리는 에이전트(12/05 SEOL, 개편안에서 기능만 가져옴).
-/// - 질문(seol-notch로 올린 것, 답을 돌려보낼 곳이 있는 알림): 누르면 그 줄에서 바로 답한다. 노치와 같은 길(AttentionAnswer).
+/// 사이드바 하단 "내 차례": SEOL의 답이나 손을 기다리는 에이전트.
+/// - 답을 돌려보낼 곳이 있는 질문: 모달에서 답한다. 전송은 노치와 같은 길(AttentionAnswer).
 /// - 답할 곳을 모르는 알림: 누르면 그 칸을 연다(노치와 같다).
 /// - 알림 없이 막힌 에이전트(권한 화면 등): 누르면 그 칸을 앞으로(sm show).
-/// 일하는 중인 에이전트는 넣지 않는다 — 여기는 SEOL이 할 일만 모으는 칸이다. 모양은 워크스페이스 줄과 같은 둥근 줄.
+/// 일하는 중인 에이전트는 넣지 않는다 — 여기는 SEOL이 할 일만 모으는 칸이다.
 enum WaitingEntry: Identifiable {
     case question(AttentionItem)
     case notice(AttentionItem)
@@ -32,93 +32,406 @@ enum WaitingEntry: Identifiable {
 
 struct WaitingSection: View {
     let entries: [WaitingEntry]
-    @State private var expanded: String?
-    @State private var sending: String?
+    var isCompact = false
+    private enum Page: Equatable { case list, answer(String, fromList: Bool) }
+    @State private var page: Page = .list
+    @State private var presented = false
+    @State private var busy = false
     @State private var failure: String?
-    @State private var showsAll = false
-    private static let limit = 5
+    @State private var isHoveringHeader = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text("내 차례")
-                    .font(.system(size: 11, weight: .semibold))
-                    .tracking(0.2)
-                    .foregroundStyle(Color(Chrome.textSecondary))
-                Text("\(entries.count)")
-                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(Color(Chrome.accent))
-                Spacer(minLength: 0)
-                if entries.count > Self.limit {
-                    Button(showsAll ? "접기" : "+\(entries.count - Self.limit)") { showsAll.toggle() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(Color(Chrome.textTertiary))
-                }
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 22)
-
-            ForEach(showsAll ? entries : Array(entries.prefix(Self.limit))) { entry in
-                WaitingRow(entry: entry, expanded: expanded == entry.id, sending: sending == entry.id,
-                           toggle: { toggle(entry) }, send: { send(entry, $0) }, open: { open(entry) })
-            }
-            .padding(.horizontal, Sidebar.listInset)
-
-            if let failure {
-                Text(failure)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Color.reconnectAmber)
-                    .lineLimit(3)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 2)
-            }
-        }
-        .padding(.bottom, 10)
-        .animation(.easeOut(duration: 0.16), value: expanded)
+    private var trayAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.3, dampingFraction: 1.0)
     }
 
-    private func toggle(_ entry: WaitingEntry) {
+    var body: some View {
+        Group {
+            if !entries.isEmpty {
+                if isCompact {
+                    compactDock
+                } else {
+                    expandedDock
+                }
+            }
+        }
+        .animation(trayAnimation, value: entries.map(\.id))
+        .animation(trayAnimation, value: isCompact)
+        // Read the destination in the presenter: the first click may select a question and
+        // open the sheet in one transaction, before the sheet has observed any state.
+        .sheet(isPresented: $presented) { [page] in modal(showing: page) }
+    }
+
+    private var compactDock: some View {
+        Button {
+            page = .list
+            failure = nil
+            presented = true
+        } label: {
+            VStack(spacing: 2) {
+                Circle()
+                    .fill(Color(Chrome.accent))
+                    .frame(width: 5, height: 5)
+                Text("\(entries.count)")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Color(Chrome.accent))
+            }
+            .frame(width: 30, height: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(isHoveringHeader ? Chrome.hover : Chrome.pane))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle())
+        .onHover { isHoveringHeader = $0 }
+        .padding(.bottom, Sidebar.listInset)
+        .help("내 차례 전체 보기")
+        .accessibilityLabel("내 차례 \(entries.count)개 전체 보기")
+        .accessibilityIdentifier("waiting.expand")
+    }
+
+    private var expandedDock: some View {
+        VStack(spacing: 0) {
+            Button {
+                page = .list
+                failure = nil
+                presented = true
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color(Chrome.accent))
+                        .frame(width: 6, height: 6)
+                    Text("내 차례")
+                        .font(.system(size: 11, weight: .semibold))
+                        .tracking(0.2)
+                        .foregroundStyle(Color(isHoveringHeader ? Chrome.textPrimary : Chrome.textSecondary))
+                    Spacer(minLength: 4)
+                    Text("\(entries.count)")
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(Color(Chrome.accent))
+                        .padding(.horizontal, 6)
+                        .frame(height: 16)
+                        .background(Capsule().fill(Color(Chrome.accent).opacity(0.14)))
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(Color(Chrome.textTertiary))
+                }
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .background(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 10,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 10,
+                        style: .continuous
+                    )
+                    .fill(Color(isHoveringHeader ? Chrome.hover : .clear))
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleStyle())
+            .onHover { isHoveringHeader = $0 }
+            .help("내 차례 전체 보기")
+            .accessibilityLabel("내 차례 \(entries.count)개 전체 보기")
+            .accessibilityIdentifier("waiting.expand")
+
+            Rectangle()
+                .fill(Color(Chrome.hairline))
+                .frame(height: 1)
+                .padding(.horizontal, 8)
+
+            VStack(spacing: 0) {
+                ForEach(entries.prefix(3)) { entry in
+                    WaitingRow(entry: entry, summary: true) { activate(entry, fromList: false) }
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(Chrome.pane))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+        )
+        .padding(.horizontal, Sidebar.listInset)
+        .padding(.bottom, Sidebar.listInset)
+    }
+
+    private func modal(showing destination: Page) -> some View {
+        VStack(spacing: 0) {
+            modalHeader(for: destination)
+                .disabled(busy)
+
+            Rectangle()
+                .fill(Color(Chrome.hairline))
+                .frame(height: 1)
+
+            Group {
+                switch destination {
+                case .list:
+                    listBody
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: -10)))
+                case .answer(let id, _):
+                    answerBody(id: id)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 10)))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.28, dampingFraction: 1.0),
+                       value: destination)
+
+            if let failure {
+                failureBanner(failure)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 14)
+            }
+        }
+        .frame(width: 460, height: 420)
+        .background(Color(Chrome.sidebar))
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func modalHeader(for destination: Page) -> some View {
+        HStack(spacing: 8) {
+            switch destination {
+            case .list:
+                Text("내 차례 · \(entries.count)")
+                    .font(.system(size: 15, weight: .semibold))
+                    .tracking(-0.25)
+                    .foregroundStyle(Color(Chrome.textPrimary))
+            case .answer(_, let fromList):
+                if fromList {
+                    SheetBackButton {
+                        page = .list
+                        failure = nil
+                    }
+                }
+                Text("답변하기")
+                    .font(.system(size: 15, weight: .semibold))
+                    .tracking(-0.25)
+                    .foregroundStyle(Color(Chrome.textPrimary))
+            }
+            Spacer()
+            SheetCloseButton { presented = false }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 12)
+    }
+
+    private var listBody: some View {
+        Group {
+            if entries.isEmpty {
+                VStack {
+                    Spacer()
+                    Text("기다리는 항목이 없습니다.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color(Chrome.textTertiary))
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(entries) { entry in
+                            WaitingRow(entry: entry, summary: false) { activate(entry, fromList: true) }
+                        }
+                    }
+                    .padding(14)
+                }
+                .scrollIndicators(.never)
+                .disabled(busy)
+            }
+        }
+    }
+
+    private func answerBody(id: String) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let entry = entries.first(where: { $0.id == id }), case .question(let item) = entry {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(item.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Color(Chrome.textPrimary))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            Text(WaitingRow.age(item.updatedAt, now: context.date))
+                                .font(.system(size: 10.5).monospacedDigit())
+                                .foregroundStyle(Color(Chrome.textTertiary))
+                        }
+                    }
+
+                    ScrollView {
+                        Text(item.message)
+                            .font(.system(size: 13))
+                            .lineSpacing(3)
+                            .foregroundStyle(Color(Chrome.textPrimary))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .scrollIndicators(.never)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(Chrome.pane))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+                )
+
+                AnswerComposer(choices: item.choices ?? [], sending: busy, palette: .chrome,
+                               send: { send(item, $0) }, open: { open(entry) })
+                    .id(item.id)
+            } else {
+                Spacer()
+                Text("더 이상 답변을 기다리지 않습니다.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Color(Chrome.textTertiary))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                Spacer()
+            }
+        }
+        .padding(16)
+    }
+
+    private func failureBanner(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.reconnectAmber)
+                .padding(.top, 1)
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(Color(Chrome.textPrimary))
+                .textSelection(.enabled)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(Chrome.raised))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.reconnectAmber.opacity(0.45), lineWidth: 1)
+        )
+    }
+
+    private func activate(_ entry: WaitingEntry, fromList: Bool) {
+        guard !busy else { return }
         failure = nil
         switch entry {
-        case .question: expanded = expanded == entry.id ? nil : entry.id
+        case .question:
+            page = .answer(entry.id, fromList: fromList)
+            presented = true
         case .notice, .agent: open(entry)
         }
     }
 
-    private func send(_ entry: WaitingEntry, _ text: String) {
-        guard case .question(let item) = entry, sending == nil else { return }
-        sending = entry.id
+    private func send(_ item: AttentionItem, _ text: String) {
+        guard !busy else { return }
+        busy = true
+        failure = nil
         Task { @MainActor in
+            defer { busy = false }
             do {
                 try await AttentionAnswer.send(item, answer: text)
-                if expanded == entry.id { expanded = nil }
-                failure = nil
+                if case .answer(_, true) = page { page = .list } else { presented = false }
             } catch { failure = "답을 못 보냈어요: \(error)" }
-            sending = nil
         }
     }
 
     private func open(_ entry: WaitingEntry) {
+        guard !busy else { return }
+        busy = true
+        failure = nil
         Task { @MainActor in
+            defer { busy = false }
             do {
                 switch entry {
                 case .question(let item), .notice(let item): try await AttentionRouter.open(item)
                 case .agent(let agent): try await AttentionRouter.reveal(agent: agent)
                 }
-                failure = nil
-            } catch { failure = "칸을 열지 못했어요: \(error)" }
+                presented = false
+            } catch {
+                if !presented { page = .list; presented = true }
+                failure = "칸을 열지 못했어요: \(error)"
+            }
         }
+    }
+}
+
+private struct SheetBackButton: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color(hovering ? Chrome.textPrimary : Chrome.textSecondary))
+                .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(hovering ? Chrome.hover : Chrome.pane))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle())
+        .onHover { hovering = $0 }
+        .accessibilityLabel("전체 목록으로")
+    }
+}
+
+private struct SheetCloseButton: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text("닫기")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color(hovering ? Chrome.textPrimary : Chrome.textSecondary))
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color(hovering ? Chrome.hover : Chrome.pane))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle())
+        .onHover { hovering = $0 }
+        .keyboardShortcut(.cancelAction)
     }
 }
 
 private struct WaitingRow: View {
     let entry: WaitingEntry
-    let expanded: Bool
-    let sending: Bool
-    let toggle: () -> Void
-    let send: (String) -> Void
-    let open: () -> Void
+    let summary: Bool
+    let activate: () -> Void
     @State private var hovering = false
     @ObservedObject private var peers = PeerDirectory.shared
 
@@ -156,75 +469,113 @@ private struct WaitingRow: View {
     private var isQuestion: Bool { if case .question = entry { return true }; return false }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button(action: toggle) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        ZStack {
-                            if let kind = agent?.kind {
-                                HarnessIcon(kind: kind)
-                                    .foregroundStyle(Color(Chrome.textSecondary))
-                                    .frame(width: 11, height: 11)
-                            } else {
-                                Circle().fill(Color(Chrome.accent)).frame(width: 6, height: 6)
-                            }
-                        }
-                        .frame(width: Sidebar.iconFrame, height: Sidebar.iconFrame)
-                        Text(name)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Color(Chrome.textPrimary))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer(minLength: 4)
-                        TimelineView(.periodic(from: .now, by: 30)) { context in
-                            Text(Self.age(since, now: context.date))
-                                .font(.system(size: 10).monospacedDigit())
-                                .foregroundStyle(Color(Chrome.textTertiary))
-                        }
-                    }
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        // 할 일이 길면 그것이 줄고, 기기 이름은 늘 다 보인다.
-                        Text(tag)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color(Chrome.accent))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .padding(.horizontal, 5)
-                            .frame(height: 15)
-                            .background(Capsule().fill(Color(Chrome.accent).opacity(0.13)))
-                        Text(host)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(Color(Chrome.textTertiary))
-                            .lineLimit(1)
-                            .fixedSize()
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.leading, Sidebar.iconFrame + 6)
-                    if !detail.isEmpty {
-                        Text(detail)
-                            .font(.system(size: 11))
-                            .foregroundStyle(Color(Chrome.textSecondary))
-                            .lineLimit(expanded ? 10 : 2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, Sidebar.iconFrame + 6)
-                    }
-                }
-                .padding(.vertical, 7)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(isQuestion ? (expanded ? "답 칸 닫기" : "여기서 답하기") : "\(name) 칸 열기")
-            if expanded, let item {
-                AnswerComposer(choices: item.choices ?? [], sending: sending, palette: .chrome, send: send,
-                               open: open)
-                    .padding(.leading, Sidebar.iconFrame + 6)
+        Button(action: activate) {
+            if summary {
+                summaryContent
+            } else {
+                detailCardContent
             }
         }
-        .padding(.horizontal, 6)
-        .background(RoundedRectangle(cornerRadius: Sidebar.listCornerRadius, style: .continuous)
-            .fill(Color(hovering || expanded ? Chrome.hover : Chrome.sidebar)))
+        .buttonStyle(PressScaleStyle())
         .onHover { hovering = $0 }
+        .help("\(name) · \(host)\n\(detail)\n\(isQuestion ? "답변하기" : "칸 열기")")
+        .accessibilityLabel("\(name), \(tag), \(host), \(isQuestion ? "답변하기" : "칸 열기")")
+        .accessibilityIdentifier("waiting.row.\(entry.id)")
+    }
+
+    private var summaryContent: some View {
+        HStack(spacing: 6) {
+            if let kind = agent?.kind {
+                HarnessIcon(kind: kind)
+                    .foregroundStyle(Color(HarnessTint.foreground(for: kind)))
+                    .frame(width: 11, height: 11)
+            } else {
+                Circle()
+                    .fill(Color(Chrome.accent).opacity(0.65))
+                    .frame(width: 5, height: 5)
+                    .frame(width: 11, height: 11)
+            }
+            Text(name)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color(Chrome.textPrimary))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            Text(tag)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(Color(Chrome.accent))
+                .lineLimit(1)
+                .padding(.horizontal, 5.5)
+                .frame(height: 16)
+                .background(Capsule().fill(Color(Chrome.accent).opacity(0.12)))
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 24)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color(hovering ? Chrome.hover : .clear))
+        )
+        .contentShape(Rectangle())
+    }
+
+    private var detailCardContent: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if let kind = agent?.kind {
+                    HarnessIcon(kind: kind)
+                        .foregroundStyle(Color(HarnessTint.foreground(for: kind)))
+                        .frame(width: 12, height: 12)
+                }
+                Text(name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color(Chrome.textPrimary))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if !host.isEmpty {
+                    Text(host)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Color(Chrome.textTertiary))
+                        .padding(.horizontal, 5.5)
+                        .frame(height: 16)
+                        .background(Capsule().fill(Color(Chrome.badgeFill)))
+                }
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    Text(Self.age(since, now: context.date))
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(Color(Chrome.textTertiary))
+                }
+                Spacer(minLength: 4)
+                Text(isQuestion ? "답변하기" : "칸 열기")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color(isQuestion ? Chrome.accent : Chrome.textSecondary))
+                    .padding(.horizontal, 7)
+                    .frame(height: 19)
+                    .background(
+                        Capsule()
+                            .fill(isQuestion ? Color(Chrome.accent).opacity(0.14) : Color(Chrome.badgeFill))
+                    )
+                    .lineLimit(1)
+            }
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 12))
+                    .lineSpacing(2)
+                    .foregroundStyle(Color(Chrome.textSecondary))
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(hovering ? Chrome.hover : Chrome.pane))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
     }
 
     static func age(_ date: Date, now: Date) -> String {

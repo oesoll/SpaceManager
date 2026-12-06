@@ -16,6 +16,20 @@ Set up seol for me: read https://raw.githubusercontent.com/oesoll/seol/main/SETU
 
 ## Why it is designed this way
 
+Click the `+` in the bottom tab strip to add a shell or harness pane **inside the
+current tab**. To split a particular pane, right-click its top-right corner and
+choose **스플릿 뷰**.
+
+Hold `+` to open a **new tab** with the team preset picker. The choices come
+from `orch team kinds`; the small team puts its lead on the left and two workers
+on the right. You can change the layout and the models and save that combination
+for next time. No team is launched until you confirm. Team presets require
+`orch`; opening an ordinary shell does not.
+
+**내 차례** at the bottom of the sidebar previews up to three pending items.
+Click its count to see the full queue, or click a question to read and answer
+it in a sheet. Notices without a reply address still open their agent pane.
+
 ### Sessions belong to seol, not to the app
 
 sm never owns an agent. Each one is a seol session held by its own `peer-hold` process on the machine it runs on; a pane only attaches to it (`sm-session attach NAME@HOST`). Layout is data too: a workspace's tabs and split tree live in `~/.smux/state/sm/workspaces/<ws>.json` on that machine, and the app draws the file. So an agent can rearrange your screen with the same commands you use, and nothing is lost when the app goes away.

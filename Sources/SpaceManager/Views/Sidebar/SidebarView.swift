@@ -5,7 +5,9 @@ import SwiftUI
 struct SidebarView: View {
     @EnvironmentObject var appState: AppState
     @Binding var isCompact: Bool
+    @State private var isHoveringNew = false
     @State private var isHoveringTheme = false
+    @State private var isHoveringToggle = false
     @ObservedObject private var peers = PeerDirectory.shared
     @ObservedObject private var attention = AttentionStore.shared
 
@@ -37,11 +39,14 @@ struct SidebarView: View {
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: Sidebar.iconSize, weight: .medium))
-                            .foregroundStyle(Color(Chrome.textSecondary))
+                            .foregroundStyle(Color(isHoveringNew ? Chrome.textPrimary : Chrome.textSecondary))
                             .frame(width: 22, height: 24)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color(isHoveringNew ? Chrome.hover : .clear)))
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleStyle())
+                    .onHover { isHoveringNew = $0 }
                     .help("New Workspace")
                     .accessibilityLabel("New Workspace")
                     themeToggle
@@ -60,15 +65,12 @@ struct SidebarView: View {
             .padding(.bottom, 8)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if !isCompact {
-                        let waiting = WaitingEntry.collect(notices: attention.ordered, peers: peers)
-                        if !waiting.isEmpty { WaitingSection(entries: waiting) }
-                    }
-                    WorkspaceListView(isCompact: isCompact)
-                }
+                WorkspaceListView(isCompact: isCompact)
             }
             .frame(maxHeight: .infinity)
+
+            WaitingSection(entries: WaitingEntry.collect(notices: attention.ordered, peers: peers),
+                           isCompact: isCompact)
         }
         .frame(maxHeight: .infinity)
         .background(Color(Chrome.sidebar))
@@ -82,9 +84,11 @@ struct SidebarView: View {
                 .font(.system(size: Sidebar.iconSize, weight: .medium))
                 .foregroundStyle(Color(isHoveringTheme ? Chrome.textPrimary : Chrome.textSecondary))
                 .frame(width: 22, height: 24)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(isHoveringTheme ? Chrome.hover : .clear)))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScaleStyle())
         .onHover { isHoveringTheme = $0 }
         .help(isDarkNow ? "라이트 모드로 전환" : "다크 모드로 전환")
         .accessibilityLabel(isDarkNow ? "Light Mode" : "Dark Mode")
@@ -96,11 +100,14 @@ struct SidebarView: View {
         } label: {
             Image(systemName: "sidebar.left")
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Color(Chrome.textSecondary))
+                .foregroundStyle(Color(isHoveringToggle ? Chrome.textPrimary : Chrome.textSecondary))
                 .frame(width: 22, height: 24)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(isHoveringToggle ? Chrome.hover : .clear)))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScaleStyle())
+        .onHover { isHoveringToggle = $0 }
         .help(isCompact ? "사이드패널 펼치기" : "사이드패널 접기")
         .accessibilityLabel(isCompact ? "Expand Sidebar" : "Collapse Sidebar")
     }

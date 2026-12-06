@@ -65,6 +65,16 @@ enum SessionLayer {
         return args
     }
 
+    static func layoutArguments(_ arguments: [String], key: String, host: String, localHost: String) -> [String] {
+        let separator = arguments.firstIndex(of: "--") ?? arguments.endIndex
+        let scope = ["--ws", key, "--json"]
+        let scoped = Array(arguments[..<separator]) + scope + Array(arguments[separator...])
+        guard separator != arguments.endIndex, host != localHost else { return scoped }
+        // The layout CLI's remote forwarder appends its scope after `--`, where it becomes
+        // harness input. Use the existing run transport and parse the scoped command on its owner.
+        return ["run", host, "--", "/bin/sh", "-c", "exec \"$HOME/.smux/bin/sm-session\" \"$@\"", "sm-session"] + scoped
+    }
+
     /// 이 워크스페이스에서 패널 없이 도는(또는 끝난) 세션 — 고르는 상자의 "가져오기" 목록.
     /// 소속은 세션 층이 정한다(세션 cwd가 워크스페이스 폴더 아래인지).
     static func backgroundSessions(workspace: String, host: String?) -> [AgentPickerSession] {
@@ -113,6 +123,36 @@ enum SessionLayer {
                                           lastActive: lastActive.map { Date(timeIntervalSince1970: $0) })
             }
         }
+    }
+}
+
+enum LayoutTerminalLaunch {
+    enum Placement {
+        case tab
+        case split(beside: String, direction: LayoutNode.Direction)
+    }
+
+    case shell
+    case harness(AgentLaunchSpec)
+    case attach(AgentPickerSession)
+
+    func arguments(at placement: Placement, cwd: String) -> [String] {
+        var args: [String]
+        switch placement {
+        case .tab: args = ["tab", "new", "--focus"]
+        case .split(let pane, let dir): args = ["split", pane, dir == .row ? "--right" : "--down", "--focus"]
+        }
+        switch self {
+        case .shell:
+            // An unbound layout pane is rendered by the app as a plain interactive shell.
+            if case .split = placement { args.append("--shell") }
+        case .harness(let spec):
+            let spawn = SessionLayer.spawnArguments(spec, pane: nil, workingDirectory: cwd)
+            args += ["--spawn"] + spawn.dropFirst()
+        case .attach(let session):
+            args += ["--attach", session.name]
+        }
+        return args
     }
 }
 

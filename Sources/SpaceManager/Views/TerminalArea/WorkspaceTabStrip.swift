@@ -30,7 +30,11 @@ struct WorkspaceTabStrip: View {
     var onRename: ((String, String) -> Void)?
     var onMove: ((String, Int) -> Void)?
     var onMoveToFine: ((String) -> Void)?
-    let onNew: () -> Void
+    let onAddPane: () -> Void
+    let onNewPresetTab: () -> Void
+    var isAddingPane = false
+    var canAddPane = true
+    var canOpenPresetTab = true
     /// 칩이 이보다 길면 옆으로 민다. 노치는 칩만큼만 넓어진다(`BottomNotch`).
     var maxWidth: CGFloat = .infinity
 
@@ -66,7 +70,10 @@ struct WorkspaceTabStrip: View {
                                 })
                         }
                     }
-                    NewTabChip(action: onNew)
+                    AddTerminalChip(onAddPane: onAddPane,
+                                    onNewPresetTab: canOpenPresetTab ? onNewPresetTab : nil,
+                                    isAddingPane: isAddingPane)
+                        .disabled(!canAddPane)
                 }
                 .padding(.horizontal, 2)
                 // 탭이 생기고 닫히고 자리를 바꾸면 이웃 칩이 미끄러져 자리를 내준다(튀지 않는 스프링).
@@ -158,24 +165,80 @@ private struct TabChip: View {
     }
 }
 
-private struct NewTabChip: View {
-    let action: () -> Void
+private struct AddTerminalChip: View {
+    let onAddPane: () -> Void
+    let onNewPresetTab: (() -> Void)?
+    var isAddingPane = false
     @State private var isHovering = false
+    @State private var isPressed = false
+    @State private var isHolding = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var helpText: String {
+        guard isEnabled else { return "프리셋용 탭을 여는 중이거나 편집 중입니다" }
+        if isAddingPane { return "패널 추가 닫기" }
+        return onNewPresetTab == nil ? "패널 추가" : "패널 추가 · 길게 누르면 프리셋용 새 탭"
+    }
+
+    private var fillColor: NSColor {
+        if isPressed && isEnabled { return Chrome.selection }
+        if isAddingPane { return Chrome.accent.withAlphaComponent(0.14) }
+        if isHovering && isEnabled { return Chrome.hover }
+        return .clear
+    }
+
+    private var iconColor: NSColor {
+        if (isHolding || isAddingPane) && isEnabled { return Chrome.accent }
+        if (isHovering || isPressed) && isEnabled { return Chrome.textPrimary }
+        return Chrome.textTertiary
+    }
 
     var body: some View {
-        Button(action: action) {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color(fillColor))
+            if onNewPresetTab != nil {
+                if reduceMotion {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color(Chrome.accent).opacity(isHolding ? 0.9 : 0), lineWidth: 1.5)
+                        .animation(.easeOut(duration: 0.14), value: isHolding)
+                } else {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .trim(from: 0, to: isHolding ? 1 : 0)
+                        .stroke(Color(Chrome.accent), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                        .padding(0.75)
+                        .animation(isHolding ? .linear(duration: 0.34) : .spring(response: 0.22, dampingFraction: 1.0),
+                                   value: isHolding)
+                }
+            }
             Image(systemName: "plus")
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Color(isHovering ? Chrome.textPrimary : Chrome.textTertiary))
-                .frame(width: 24, height: WorkspaceTabStrip.height - 2)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(isHovering ? Chrome.hover : .clear)))
-                .contentShape(Rectangle())
+                .foregroundStyle(Color(iconColor).opacity(isEnabled ? 1 : 0.5))
+                .rotationEffect(.degrees(isAddingPane ? 45 : 0))
+                .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.28, dampingFraction: 1.0),
+                           value: isAddingPane)
         }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-        .help("새 탭 (⌘T)")
-        .accessibilityLabel("새 탭")
+        .frame(width: 24, height: WorkspaceTabStrip.height - 2)
+        .scaleEffect(isPressed && !reduceMotion ? 0.92 : 1)
+        .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 1.0), value: isPressed)
+        .contentShape(Rectangle())
+        .overlay {
+            PressHoldInteraction(
+                isEnabled: isEnabled,
+                accessibilityLabel: isAddingPane ? "패널 추가 닫기" : "패널 추가",
+                toolTip: helpText,
+                onPressedChanged: { isPressed = $0 },
+                onHoldingChanged: { isHolding = $0 },
+                onHoverChanged: { isHovering = $0 },
+                onTap: onAddPane,
+                onHold: onNewPresetTab
+            )
+        }
+        .help(helpText)
+        .accessibilityActions {
+            if let onNewPresetTab, isEnabled { Button("프리셋용 새 탭", action: onNewPresetTab) }
+        }
     }
 }
 

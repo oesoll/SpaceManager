@@ -45,6 +45,7 @@ private struct PaneCard: View {
     let onFocus: () -> Void
     let onClose: (() -> Void)?
     let onZoom: () -> Void
+    var onSplit: ((PaneAxis) -> Void)?
     /// 패널이 하나뿐인 탭은 이름표 없이 그린다 — 지금까지의 터미널 카드와 똑같다.
     var showsLegend = true
     /// 이름표 오른쪽 끝의 글자 버튼 하나(예: tmux에 남은 에이전트 옮기기).
@@ -94,9 +95,12 @@ private struct PaneCard: View {
                     legend
                         .padding(.top, 6)
                         .padding(.trailing, 8)
+                } else if onSplit != nil {
+                    PaneGrab(handlers: nil, onClick: onFocus, menu: menuItems, rightClickOnly: true)
+                        .frame(width: 44, height: 24)
                 }
             }
-            .background(PaneFocusMonitor(onPress: onFocus))
+            .background(PaneFocusMonitor(cuts: cuts, onPress: onFocus))
             .scaleEffect(isLifted && !reduceMotion ? 0.985 : 1)
             .shadow(color: .black.opacity(isLifted ? 0.35 : 0), radius: isLifted ? 22 : 0, y: isLifted ? 10 : 0)
             .opacity(isLifted ? 0.96 : 1)
@@ -112,6 +116,10 @@ private struct PaneCard: View {
     /// 이름표·손잡이의 우클릭 메뉴.
     private var menuItems: [PaneGrab.MenuItem] {
         var items = [PaneGrab.MenuItem(title: isZoomed ? "확대 끝내기" : "이 패널 확대", run: onZoom)]
+        if let onSplit {
+            items.append(.init(title: "스플릿 뷰: 오른쪽…", run: { onSplit(.horizontal) }, separatorBefore: true))
+            items.append(.init(title: "스플릿 뷰: 아래쪽…", run: { onSplit(.vertical) }))
+        }
         if let onMoveToFine { items.append(.init(title: "Fine으로 옮기기", run: onMoveToFine)) }
         if let onClose { items.append(.init(title: "패널 닫기", run: onClose, separatorBefore: true)) }
         return items
@@ -148,6 +156,7 @@ struct PaneGrab: NSViewRepresentable {
     let handlers: PaneDragHandlers?
     let onClick: () -> Void
     let menu: [MenuItem]
+    var rightClickOnly = false
 
     func makeNSView(context: Context) -> PaneGrabView {
         let view = PaneGrabView()
@@ -159,6 +168,7 @@ struct PaneGrab: NSViewRepresentable {
         view.handlers = handlers
         view.onClick = onClick
         view.items = menu
+        view.rightClickOnly = rightClickOnly
     }
 }
 
@@ -166,6 +176,7 @@ final class PaneGrabView: NSView {
     var handlers: PaneDragHandlers? { didSet { window?.invalidateCursorRects(for: self) } }
     var onClick: (() -> Void)?
     var items: [PaneGrab.MenuItem] = []
+    var rightClickOnly = false
 
     /// 이만큼 움직여야 끌기다 — 눌러서 포커스만 옮기려던 손이 카드를 흔들지 않게.
     static let threshold: CGFloat = 5
@@ -173,6 +184,13 @@ final class PaneGrabView: NSView {
     private var dragging = false
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // In a single-pane tab the hit region overlaps terminal text. Leave left clicks,
+        // selection drags and scrolling to the terminal; only claim the context-menu event.
+        if rightClickOnly, NSApp.currentEvent?.type != .rightMouseDown { return nil }
+        return super.hitTest(point)
+    }
 
     override func resetCursorRects() {
         if handlers != nil { addCursorRect(bounds, cursor: dragging ? .closedHand : .openHand) }
@@ -342,23 +360,34 @@ private struct PaneLegend: View {
 /// SwiftUI 제스처로는 못 잡는다 — 창의 마우스 다운을 엿보고 이벤트는 그대로 흘려보낸다.
 /// 누르는 순간 옮긴다(놓을 때가 아니라).
 private struct PaneFocusMonitor: NSViewRepresentable {
+    let cuts: CardCuts
     let onPress: () -> Void
 
     func makeNSView(context: Context) -> MonitorView {
         let view = MonitorView()
+        view.cuts = cuts
         view.onPress = onPress
         return view
     }
 
     func updateNSView(_ view: MonitorView, context: Context) {
+        view.cuts = cuts
         view.onPress = onPress
     }
 
     final class MonitorView: NSView {
+        var cuts: CardCuts = .none
         var onPress: (() -> Void)?
         private var monitor: Any?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        private func isInsideNotch(_ point: NSPoint) -> Bool {
+            guard point.y <= cuts.depth else { return false }
+            let inLeft = cuts.leftEnd - cuts.leftStart >= 0.5 && point.x >= cuts.leftStart && point.x <= cuts.leftEnd
+            let inRight = cuts.rightEnd - cuts.rightStart >= 0.5 && point.x >= cuts.rightStart && point.x <= cuts.rightEnd
+            return inLeft || inRight
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -368,7 +397,7 @@ private struct PaneFocusMonitor: NSViewRepresentable {
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
                 guard let self, let window = self.window, event.window === window else { return event }
                 let point = self.convert(event.locationInWindow, from: nil)
-                if self.bounds.contains(point) { self.onPress?() }
+                if self.bounds.contains(point), !self.isInsideNotch(point) { self.onPress?() }
                 return event
             }
         }
@@ -547,6 +576,7 @@ struct LayoutTabView: View {
                      onFocus: { if mayFocus() && focused != id { appState.focusLayoutPane(id, in: layout) } },
                      onClose: multiple ? { appState.closeLayoutPane(id, in: layout) } : nil,
                      onZoom: { appState.zoomLayoutPane(id, in: layout) },
+                     onSplit: isShown ? { axis in appState.beginLayoutSplit(axis, in: layout, beside: id) } : nil,
                      showsLegend: multiple,
                      legendAction: migrateAction(for: id, session: session),
                      // Fine 탭은 Claude·Codex만 보인다 — 에이전트(peer 행)가 있는 패널에만.
