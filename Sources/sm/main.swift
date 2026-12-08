@@ -114,8 +114,12 @@ let appVerbs: Set<String> = ["app", "windows", "window", "workspaces", "project"
                              "activity", "ping", "notify", "notch", "show", "reveal", "hide", "toggle", "to-fine"]
 let sessionCLI = (NSHomeDirectory() as NSString).appendingPathComponent(".smux/bin/sm-session")
 
+let usageStarted = Date()
+var usageOutcome: (code: Int32, error: String)?  // 실패로 끝날 때만; recordUsage가 읽는다
+
 func fail(_ message: String, code: Int32 = 1) -> Never {
     FileHandle.standardError.write(("sm: " + message + "\n").data(using: .utf8)!)
+    usageOutcome = (code, "sm: " + message)
     exit(code)
 }
 
@@ -133,6 +137,8 @@ func execLayer(_ args: [String]) -> Never {
 /// 세션 층을 불러 출력을 받는다(맥에서 결과를 앱 쪽 사실과 합칠 때만).
 func runLayer(_ args: [String]) -> (status: Int32, out: Data, err: String) {
     let p = Process(); p.executableURL = URL(fileURLWithPath: sessionCLI); p.arguments = args
+    // 이 명령 안에서 부르는 세션 층은 사용 기록에 따로 남지 않는다: 바깥 명령을 recordUsage가 적는다.
+    var env = ProcessInfo.processInfo.environment; env["SM_USAGE_INNER"] = "1"; p.environment = env
     let out = Pipe(), err = Pipe(); p.standardOutput = out; p.standardError = err
     do { try p.run() } catch { return (127, Data(), "\(error)") }
     let data = out.fileHandleForReading.readDataToEndOfFile()
@@ -322,10 +328,14 @@ func requireSidebar(_ ref: String) -> (SidebarEntry, [SidebarEntry]) {
     guard let entries = sidebarEntries() else { fail("sm 앱이 꺼져 있다 — 사이드바는 앱이 켜져 있어야 바꾼다 (open -a SpaceManager)") }
     guard let entry = findSidebar(ref, in: entries) else {
         let names = entries.map { $0.name == $0.layout ? wsRef($0) : "\(wsRef($0))(\($0.name))" }
-        fail("사이드바에 \(ref) 워크스페이스가 없다 — 있는 것: " + names.joined(separator: ", "))
+        // 배치는 있는데 사이드바에 없을 때 다음 할 일을 말한다(12/08: 그걸 몰라 두 번째 시도에서야 찾았다).
+        let hint = layoutExists(ref) ? " — \(ref) 배치는 있다: sm ws new \(ref) [-w WINDOW]가 사이드바에 넣는다" : ""
+        fail("사이드바에 \(ref) 워크스페이스가 없다\(hint) — 사이드바에 있는 것: " + names.joined(separator: ", "))
     }
     return (entry, entries)
 }
+
+func layoutExists(_ ref: String) -> Bool { runLayer(["layout", ref, "--json"]).status == 0 }
 
 /// 바꾼 뒤 그 창의 사이드바 순서를 한 줄로(* = SEOL이 보는 것).
 func printSidebarOrder(window: String) {
@@ -373,6 +383,10 @@ func moveWorkspace(_ rest: [String]) -> Never {
     if let flag = rest.firstIndex(where: { $0 == "-w" || $0 == "--window" }) ?? windowFlagBeforeVerb.map({ _ in rest.count }) {
         guard let window = flag < rest.count ? (flag + 1 < rest.count ? rest[flag + 1] : nil) : windowFlagBeforeVerb else {
             fail("sm ws move WS -w WINDOW (창은 sm windows)")
+        }
+        // 사이드바 어디에도 없는 배치는 그 창 사이드바에 넣는 것이 옮기는 것이다(12/08 sm feedback).
+        if let entries = sidebarEntries(), findSidebar(rest[0], in: entries) == nil, layoutExists(rest[0]) {
+            newWorkspace([rest[0], "-w", window], json: wantsJSON)
         }
         let (entry, _) = requireSidebar(rest[0])
         let moved = appCall("ws.transfer", ["ws": entry.id, "to": window]) as? [String: Any]
@@ -434,6 +448,42 @@ let windowFlagBeforeVerb: String? = {
     return nil
 }()
 let wantsJSON = argv.contains("--json")
+/// 앱이 맡는 명령(ws new·move·rename …)을 세션 층과 같은 usage.jsonl 줄로 남긴다 — sm feedback의 "commands before"가
+/// 이것을 읽는다. 전에는 그 명령이 안에서 부른 세션 층 호출이 대신 적혀, 성공한 ws new가 "workspace exists ✗"로 보이고
+/// 실패한 ws move는 아예 없었다(12/08). 값은 적지 않는다: 이름 하나와 깃발 이름만(sm_usage.summarize와 같은 모양).
+/// 세션 층으로 exec하는 동사는 여기 오지 않는다(exec는 atexit를 부르지 않는다) — 그쪽은 세션 층이 적는다.
+func recordUsage() {
+    let env = ProcessInfo.processInfo.environment
+    guard let who = env["PEER_NAME"].flatMap({ $0.isEmpty ? nil : $0 }) ?? (isatty(0) != 0 ? "tty" : nil),
+          let start = verbIndex else { return }
+    var args = Array(argv[start...])
+    if let cut = args.firstIndex(of: "--") { args = Array(args[..<cut]) }
+    args = args.filter { $0 != "--json" }
+    guard let verb = args.first, !["watch", "attach", "-h", "help"].contains(verb) else { return }
+    var rest = Array(args.dropFirst())
+    var sub: String?
+    if ["ws", "tab"].contains(verb), let first = rest.first, !first.hasPrefix("-") { sub = first; rest.removeFirst() }
+    let flagWords = argv[..<start].filter { $0.hasPrefix("-") } + rest.filter { $0.hasPrefix("-") }
+    let flags = Set(flagWords.map { String($0.split(separator: "=", maxSplits: 1)[0]) }).sorted()
+    let target = rest.first { !$0.hasPrefix("-") }.flatMap { $0.count <= 64 && !$0.contains(" ") ? $0 : nil }
+    let outcome = usageOutcome ?? (0, "")
+    let config = env["PEER_CONFIG"] ?? ((env["XDG_CONFIG_HOME"] ?? NSHomeDirectory() + "/.config") + "/peer")
+    let named = (try? String(contentsOfFile: config + "/hostname", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let entry: [String: Any] = [
+        "at": (Date().timeIntervalSince1970 * 1000).rounded() / 1000, "host": named.flatMap { $0.isEmpty ? nil : $0 } ?? "mac",
+        "who": who, "ok": outcome.code == 0, "code": outcome.code, "ms": Int(Date().timeIntervalSince(usageStarted) * 1000),
+        "error": outcome.error.isEmpty ? NSNull() : String(outcome.error.suffix(300)) as Any,
+        "verb": verb, "sub": sub.map { $0 as Any } ?? NSNull(), "target": target.map { $0 as Any } ?? NSNull(), "flags": flags]
+    guard let data = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]) else { return }
+    let dir = env["SM_STATE"] ?? NSHomeDirectory() + "/.smux/state/sm"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let path = dir + "/usage.jsonl"
+    if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
+    guard let handle = FileHandle(forWritingAtPath: path) else { return }
+    handle.seekToEndOfFile(); handle.write(data + Data("\n".utf8)); try? handle.close()
+}
+
+atexit { recordUsage() }
 switch verb {
 case nil:
     printHelp()
@@ -519,7 +569,7 @@ while i < argv.count {
     }
     i += 1
 }
-guard let group = positional.first else { print(appUsage); exit(1) }
+guard let group = positional.first else { print(appUsage); usageOutcome = (1, "usage"); exit(1) }
 let sub = positional.count > 1 ? positional[1] : nil
 let rest = Array(positional.dropFirst(2))
 var args: [String: Any] = [:]
@@ -628,11 +678,9 @@ do {
         print(render(command: command, result: result))
     }
 } catch let error as CLIError {
-    FileHandle.standardError.write("sm: \(error.message)\n".data(using: .utf8)!)
-    exit(1)
+    fail(error.message)
 } catch {
-    FileHandle.standardError.write("sm: \(error)\n".data(using: .utf8)!)
-    exit(1)
+    fail("\(error)")
 }
 
 // MARK: - 사람이 읽는 출력
