@@ -71,8 +71,13 @@ final class LayoutTerminals {
         } else if let agent = pane?.agent(layoutHost: layout.host) {
             session = TerminalSession(name: agent.name, workingDirectory: workspace.rootPath,
                                       attachment: .agent(name: agent.name, host: agent.host, agent: nil))
+        } else if let pane, Self.isShellPane(pane) {
+            // 세션이 없는 셸 패널: 세션 층이 이 패널 몫으로 쥔 셸(원격 워크스페이스면 그 기기의 셸)에 붙는다.
+            session = TerminalSession(name: TerminalSession.defaultShellName(remoteHost: workspace.remoteHost),
+                                      workingDirectory: workspace.rootPath,
+                                      attachment: .paneShell(pane: paneID, workspace: layout.workspace, host: layout.host))
         } else {
-            // 세션이 없는 셸 패널. 원격 워크스페이스면 그 기기의 셸이다.
+            // 배치에 아직 없는 패널: 예전처럼 앱이 띄우는 셸.
             session = TerminalSession(name: TerminalSession.defaultShellName(remoteHost: workspace.remoteHost),
                                       workingDirectory: workspace.rootPath, remoteHost: workspace.remoteHost)
         }
@@ -86,8 +91,14 @@ final class LayoutTerminals {
         case .agent(let name, let sessionHost, _):
             guard let agent = pane?.agent(layoutHost: host) else { return false }
             return agent.name == name && agent.host == sessionHost
-        case .shell: return pane?.session == nil
+        case .paneShell: return pane.map(isShellPane) ?? false
+        case .shell: return pane.map { !isShellPane($0) && $0.session == nil } ?? true
         }
+    }
+
+    /// 세션 층이 셸을 쥐어 주는 빈 셸 패널(sm_session.is_shell_pane과 같은 판정).
+    static func isShellPane(_ pane: WorkspaceLayout.Pane) -> Bool {
+        pane.shell && pane.session == nil && pane.tmuxPane == nil
     }
 
     /// 어느 배치에도 없는 패널의 터미널을 닫는다(세션은 세션 층에서 계속 돈다).

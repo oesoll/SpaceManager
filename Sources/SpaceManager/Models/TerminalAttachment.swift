@@ -15,6 +15,12 @@ enum TerminalAttachment: Equatable {
     case shell
     /// 세션 층이 아는 에이전트(이름@기기)의 터미널. 이름이 곧 세션이다. `agent`는 상태를 잇는 peer 행 id.
     case agent(name: String, host: String, agent: String?)
+    /// 배치의 빈 셸 패널(`p-…`). 셸은 세션 층이 그 패널 몫으로 쥔다(`sh-<패널>`, 처음 붙을 때 생긴다) — 연결이
+    /// 끊기거나 앱을 다시 켜도 같은 셸에 다시 붙는다(tmux처럼, 12/06 SEOL). 패널을 닫으면 세션 층이 그 셸을 끝낸다.
+    case paneShell(pane: String, workspace: String, host: String)
+
+    /// `attach --pane-shell`의 종료 코드: 그 패널이 더는 빈 셸 패널이 아니다(닫혔거나 세션에 넘어갔다). 다시 붙지 않는다.
+    static let paneGone: Int32 = 3
 
     /// 로그인 셸이 실행할 명령. nil이면 셸 그대로.
     /// `recordingExitTo`: 명령이 끝날 때 셸이 종료 코드를 적을 파일(TerminalSession.exitStatusPath).
@@ -23,6 +29,10 @@ enum TerminalAttachment: Equatable {
         switch self {
         case .shell:
             return nil
+        case .paneShell(let pane, let workspace, let host):
+            let attach = "exec " + Self.quote(SessionLayer.executable) + " attach --pane-shell " + Self.quote(pane)
+                + " --ws " + Self.quote(workspace + "@" + host)
+            return path.map { Self.recordingExit(attach, to: $0) } ?? attach
         case .agent(let name, let host, _) where path != nil:
             return Self.recordingExit("exec " + Self.quote(SessionLayer.executable) + " attach " + Self.quote(name + "@" + host)
                                       + (noScreen ? " --no-screen" : ""), to: path!)

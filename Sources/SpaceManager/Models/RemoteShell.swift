@@ -29,10 +29,14 @@ enum RemoteShell {
     }
 
     /// 로컬 셸이 실행할 한 줄: `ssh -t host 'bash -lc <script>'`. keepalive로 슬립/네트워크 전환 시
-    /// 죽은 연결을 빨리 정리한다.
+    /// 죽은 연결을 빨리 정리한다. LogLevel=ERROR: 연결이 끝날 때 ssh가 INFO로 찍는 "Shared connection to arch
+    /// closed."가 재연결 때마다 패널에 남았다(12/06 SEOL). 접속 실패 같은 진짜 오류는 그대로 보인다.
+    /// ControlPath=none: 공유 연결(~/.ssh/config의 ControlMaster)을 타지 않고 제 연결을 쓴다. 공유 연결이 끊긴 뒤
+    /// 다시 붙는 ssh 여럿이 새 마스터 자리를 다투면 진 쪽이 "ControlSocket … already exists, disabling multiplexing"을
+    /// 패널에 찍었고(12/06 SEOL), 공유 연결 위에서는 위의 keepalive도 적용되지 않았다(마스터의 설정을 따른다).
     static func launchCommand(host: String, remoteScript: String) -> String {
         let remoteCommand = "bash -lc " + remoteScript.shQuoted
-        return "exec ssh -t -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "
+        return "exec ssh -t -o ConnectTimeout=8 -o ControlPath=none -o LogLevel=ERROR -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "
             + host.shQuoted + " -- " + remoteCommand.shQuoted
     }
 

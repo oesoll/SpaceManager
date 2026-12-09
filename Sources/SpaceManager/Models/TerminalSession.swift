@@ -162,7 +162,9 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         }
         if let remoteHost, !remoteHost.trimmingCharacters(in: .whitespaces).isEmpty {
             // 원격 디렉토리는 원래 경로에서 계산한다 — 로컬에 없어도 원격엔 있다.
-            return ["-lc", RemoteShell.shellCommand(host: remoteHost, directory: RemoteShell.directory(forLocalPath: workingDirectory))]
+            let command = RemoteShell.shellCommand(host: remoteHost, directory: RemoteShell.directory(forLocalPath: workingDirectory))
+            // ssh의 종료 코드를 적어 둔다. 끊겨서 끝났는지(255) 셸을 끝냈는지를 그것으로 가른다(reconnects).
+            return ["-lc", exitStatusPath.map { TerminalAttachment.recordingExit(command, to: $0) } ?? command]
         }
         return []   // 순수 인터랙티브 로그인 셸
     }
@@ -278,10 +280,10 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         handleExit(exitCode: code, connectedFor: connectedFor)
     }
 
-    /// PTY 종료 처리. 세션 패널의 attach만 다시 붙이고, 그 동안 터미널 화면은
-    /// 끊기기 전 마지막 프레임을 유지한다 (오류 화면으로 바꾸지 않는다). 셸 패널은 끝난 대로 둔다.
+    /// PTY 종료 처리. 세션 패널의 attach와 끊긴 원격 셸만 다시 붙이고(reconnects), 그 동안 터미널 화면은
+    /// 끊기기 전 마지막 프레임을 유지한다 (오류 화면으로 바꾸지 않는다). 직접 끝낸 셸은 끝난 대로 둔다.
     func handleExit(exitCode: Int32, connectedFor: TimeInterval) {
-        guard attachesAgent else {
+        guard Self.reconnects(attachment: attachment, remoteHost: remoteHost, exitCode: exitCode) else {
             isReconnecting = false
             return
         }
@@ -295,10 +297,26 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         }
     }
 
-    /// 세션 층의 세션을 보이는 패널인가(`sm-session attach NAME@HOST`, 이 맥이든 다른 기기든).
-    private var attachesAgent: Bool {
+    /// 끝난 패널을 다시 붙이는가. 세션 패널은 언제나(ReconnectPolicy). 배치의 셸 패널도 세션 층의 셸을 보이므로
+    /// 언제나 — 그 패널이 더는 셸 패널이 아니라는 답(paneGone)만 빼고. 배치 밖 원격 셸 패널은 ssh 자신이 실패했을 때(255)만:
+    /// 맥이 잠들거나 망이 바뀌어 공유 연결이 끊기면 ssh는 255로 끝난다(12/06 실측: 마스터를 죽이자 255와
+    /// "Shared connection to arch closed."). 전에는 셸 패널을 끝난 대로 둬서, 그 패널은 입력을 받지 않는 채
+    /// 마지막 화면만 남았다(12/06 SEOL). 셸을 직접 끝냈으면(exit) ssh는 셸의 코드로 끝나니 그대로 둔다.
+    /// 한계: 다시 붙으면 새 셸이다 — 그 셸에서 돌던 것(agy 같은)은 끊길 때 이미 죽었다. 끊겨도 살아 있어야 하는
+    /// 셸이 흔해지면 원격 셸 패널을 세션 층의 셸(`sm spawn NAME --kind shell`)로 띄운다.
+    static func reconnects(attachment: TerminalAttachment, remoteHost: String?, exitCode: Int32) -> Bool {
         if case .agent = attachment { return true }
-        return false
+        if case .paneShell = attachment { return exitCode != TerminalAttachment.paneGone }
+        guard let remoteHost, !remoteHost.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        return exitCode == 255
+    }
+
+    /// 세션 층의 세션을 보이는 패널인가(`sm-session attach NAME@HOST`·배치 셸 패널, 이 맥이든 다른 기기든).
+    private var attachesAgent: Bool {
+        switch attachment {
+        case .agent, .paneShell: return true
+        case .shell: return false
+        }
     }
 
     /// 맥이 깨어나면 다시 붙기를 기다리던 패널은 대기를 버리고 곧 다시 시도한다 — 잠든 사이 쌓인 대기
