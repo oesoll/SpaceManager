@@ -217,13 +217,14 @@ final class SessionStageTests: XCTestCase {
         XCTAssertNil(stage.caption)
         try capture("03-recovered")
 
-        // 6. 오래 가려졌다(내림) 다시 봄: 얼린 화면 아래에서 다시 붙고, 빨리 붙으면 막 없이 그대로 걷힌다.
+        // 6. 오래 가려졌다(내림) 다시 봄: 얼린 화면 위에서 즉시 빛이 돌고, 붙는 대로 키를 받는다.
         director.park()
         XCTAssertTrue(stage.isCovered)
         XCTAssertEqual(stage.look, .clear, "a parked pane keeps its frame without a veil")
         XCTAssertNil(session.terminalView)
         // 창이 다시 보였다(가림이 걷힘 등) — 화면 갱신 없이도 다시 붙는다.
         session.resumeIfParked()
+        XCTAssertEqual(stage.look, .waking, "even a fast reattach must start the edge light immediately")
         XCTAssertTrue(wait(5) { get("count") == "4" }, "showing it again did not attach")
         XCTAssertTrue(wait(6) { !stage.isCovered }, "it did not lift after attaching again")
     }

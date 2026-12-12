@@ -38,6 +38,7 @@ final class SessionStageDirector {
     private var subscription: UUID?
     private var watchesAlone = false
     private var watchRestart: DispatchWorkItem?
+    private var watchAttempt = 0
     private var reconnect: DispatchWorkItem?
     private var reconnectAttempt = 0
     private var isRecovering = false
@@ -49,11 +50,6 @@ final class SessionStageDirector {
     /// 일부러 끝낸 표면. 약한 참조다 — 주소(ObjectIdentifier)로 들고 있으면 끝남이 끝내 오지 않은 표면의 주소를
     /// 새 표면이 물려받아, 진짜 끊김이 '일부러 끝냄'으로 보여 다시 붙지 않았다(11/04 flat ops-lead, sm-ghostty 진단).
     private let endedOnPurpose = NSHashTable<GhosttyTerminalView>.weakObjects()
-    /// 얼린 화면 아래에서 다시 붙는 동안, 오래 걸리면 "연결 중" 모습으로 바꾸는 예약.
-    private var connectingLook: DispatchWorkItem?
-    /// 빠르게 다시 붙으면(대부분) 막도 빛도 없이 얼린 화면이 그대로 걷힌다. 이보다 오래 걸릴 때만 "연결 중"을 보인다
-    /// — 탭을 오갈 때마다 빛이 번쩍이면 오히려 거슬린다.
-    static let connectingAfter: TimeInterval = 0.3
 
     init(target: String, makeSurface: @escaping () -> GhosttyTerminalView) {
         self.target = target
@@ -63,8 +59,6 @@ final class SessionStageDirector {
             guard let self else { return }
             self.finishColdLaunch()
             self.reconnectAttempt = 0
-            self.connectingLook?.cancel()
-            self.connectingLook = nil
             self.stage.caption = nil
             if self.isRecovering {
                 self.onLiveChange(self.stage.live)
@@ -83,7 +77,10 @@ final class SessionStageDirector {
         state = nil
         // The stage can now own focus/keys while state and the first frame are
         // pending. Do not replace a parked frame.
-        if !stage.isCovered { stage.freeze(look: .clear) }
+        // Start the edge light before the state/SSH round trip. It can finish
+        // over a live surface; neither input nor reveal waits on decoration.
+        if stage.isCovered { stage.setLook(.waking) }
+        else { stage.freeze(look: .waking) }
         let generation = watchGeneration
         Self.pathQueue.async { [weak self] in
             _ = UserShellEnvironment.path // one login shell for the app, never wait for it on main
@@ -100,8 +97,7 @@ final class SessionStageDirector {
         isPresented = shown
         // Keep established sessions for fast switches, not unfinished starts.
         if !shown, coldLaunch != .finished { park() }
-        stage.scene?.isShown = shown
-        stage.live?.isShown = shown
+        stage.isShown = shown
     }
 
     private func finishColdLaunch() {
@@ -131,7 +127,6 @@ final class SessionStageDirector {
         finishColdLaunch()
         stopWatch()
         finishRecovery()
-        cancelConnectingLook()
         if wasStarting, stage.isCovered {
             // The initial surface may still have a deferred Ghostty launch and
             // no PID to signal. Discard it rather than preserving it as a scene.
@@ -150,7 +145,6 @@ final class SessionStageDirector {
         finishColdLaunch()
         stopWatch()
         finishRecovery()
-        cancelConnectingLook()
         cancelScreenRead()
         stage.clear()
         onLiveChange(nil)
@@ -204,7 +198,6 @@ final class SessionStageDirector {
 
     private func rest(gone: Bool) {
         finishRecovery()
-        cancelConnectingLook()
         if let live = stage.live { endOnPurpose(live) }
         if stage.isCovered && stage.scene != nil { stage.cancelAttach() }
         else { stage.freeze(look: .dimmed) }
@@ -245,23 +238,6 @@ final class SessionStageDirector {
             // first nonempty frame; waking/reconnecting still requires quiet.
             stage.revealWhenQuiet(after: firstReadyFrame ? 0 : 0.2, patience: blankPatience)
         }
-        // 얼린 화면 아래에서 다시 붙는 중(가려졌다 다시 봄): 오래 걸리면 깨울 때와 같은 "연결 중" 모습.
-        if stage.isCovered && stage.look == .clear { scheduleConnectingLook() }
-    }
-
-    private func scheduleConnectingLook() {
-        cancelConnectingLook()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isActive, self.stage.isCovered, self.stage.look == .clear else { return }
-            self.stage.setLook(.waking)
-        }
-        connectingLook = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.connectingAfter, execute: work)
-    }
-
-    private func cancelConnectingLook() {
-        connectingLook?.cancel()
-        connectingLook = nil
     }
 
     /// 표면의 자식(attach)이 끝났다.
@@ -277,7 +253,6 @@ final class SessionStageDirector {
         onLiveChange(nil)
         recoveryPresentation?.invalidate()
         recoveryPresentation = nil
-        cancelConnectingLook()
         if !isRecovering {
             isRecovering = true
             onReconnecting(true)
@@ -493,6 +468,7 @@ final class SessionStageDirector {
                     MainActor.assumeIsolated {
                         guard let self, self.watcher === process else { return }
                         heardAny = true
+                        self.watchAttempt = 0
                         self.apply(state)
                     }
                 }
@@ -510,12 +486,7 @@ final class SessionStageDirector {
                         self.apply("ready")
                         return
                     }
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self, self.isActive else { return }
-                        self.watchAlone()
-                    }
-                    self.watchRestart = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+                    self.retryWatch()
                 }
             }
         }
@@ -525,18 +496,24 @@ final class SessionStageDirector {
             // 세션 층을 띄우지 못했다(배포 중에 파일이 잠깐 없었다 등). 보이는 동안 다시 시도한다 — 그냥 돌아가면
             // 켜진 채로 아무것도 듣지 않아, 패널이 앱을 다시 켤 때까지 텅 빈 채였다(11/01 sm-front 워크스페이스).
             output.fileHandleForReading.readabilityHandler = nil
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.isActive else { return }
-                self.watchAlone()
-            }
-            watchRestart = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+            retryWatch()
             return
         }
         watcher = process
     }
 
+    private func retryWatch() {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isActive, self.watcher == nil else { return }
+            self.watchAlone()
+        }
+        watchRestart = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + ReconnectPolicy.watchDelay(attempt: watchAttempt), execute: work)
+        watchAttempt += 1
+    }
+
     private func stopWatch() {
+        watchAttempt = 0
         watchGeneration = UUID()
         if let subscription {
             let (name, host) = Self.split(target)

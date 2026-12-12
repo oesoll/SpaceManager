@@ -42,6 +42,7 @@ final class SessionStateHub {
     private var process: Process?
     private var input: FileHandle?
     private var restart: DispatchWorkItem?
+    private var watchAttempt = 0
     private var idleStop: DispatchWorkItem?
     private(set) var unsupported = false
 
@@ -108,8 +109,10 @@ final class SessionStateHub {
             guard !rows.isEmpty else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    guard let self, self.process === process else { return }
                     heardAny = true
-                    rows.forEach { self?.deliver(name: $0.0, state: $0.1) }
+                    self.watchAttempt = 0
+                    rows.forEach { self.deliver(name: $0.0, state: $0.1) }
                 }
             }
         }
@@ -132,12 +135,7 @@ final class SessionStateHub {
                         return
                     }
                     // ssh가 끊기는 등으로 끝났다. 보는 이름이 남아 있으면 다시 듣는다.
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self, self.process == nil, !self.subscribers.isEmpty else { return }
-                        self.start()
-                    }
-                    self.restart = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+                    self.retryWatch()
                 }
             }
         }
@@ -145,17 +143,22 @@ final class SessionStateHub {
             try process.run()
         } catch {
             output.fileHandleForReading.readabilityHandler = nil
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.process == nil, !self.subscribers.isEmpty else { return }
-                self.start()
-            }
-            restart = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+            retryWatch()
             return
         }
         self.process = process
         self.input = input.fileHandleForWriting
         subscribers.keys.sorted().forEach { send("+" + $0) }
+    }
+
+    private func retryWatch() {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.process == nil, !self.subscribers.isEmpty else { return }
+            self.start()
+        }
+        restart = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + ReconnectPolicy.watchDelay(attempt: watchAttempt), execute: work)
+        watchAttempt += 1
     }
 
     private func send(_ line: String) {
@@ -182,6 +185,7 @@ final class SessionStateHub {
     }
 
     private func stop() {
+        watchAttempt = 0
         restart?.cancel()
         restart = nil
         let process = self.process

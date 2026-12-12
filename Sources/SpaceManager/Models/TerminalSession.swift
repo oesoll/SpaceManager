@@ -480,6 +480,12 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 enum ReconnectPolicy {
     static func blankPatience(local: Bool) -> TimeInterval { local ? 1.5 : 30 }
 
+    // The state channel gates all panes on a host. Retry a transient loss
+    // promptly, but keep the old three-second cadence on a sustained outage.
+    static func watchDelay(attempt: Int) -> TimeInterval {
+        min(3, delay(attempt: attempt, connectedFor: 0))
+    }
+
     static func delay(attempt: Int, connectedFor: TimeInterval) -> TimeInterval {
         // A dropped viewer often still has a healthy holder. Try it once promptly; an
         // unreachable host still backs off and a stable connection resets the budget.

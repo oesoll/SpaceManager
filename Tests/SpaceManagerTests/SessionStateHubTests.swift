@@ -13,6 +13,10 @@ final class SessionStateHubTests: XCTestCase {
         return condition()
     }
 
+    func testWatchRetryIsPromptAndBounded() {
+        XCTAssertEqual((0...4).map { ReconnectPolicy.watchDelay(attempt: $0) }, [0.25, 1, 3, 3, 3])
+    }
+
     func testManyNamesShareOneProcess() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hub-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -76,7 +80,7 @@ final class SessionStateHubTests: XCTestCase {
         var states: [String] = [], unsupported = false
         _ = SessionStateHub.shared(host: "arch", executable: flaky).subscribe("b", onState: { states.append($0) },
                                                                              onUnsupported: { unsupported = true })
-        XCTAssertTrue(wait(12) { states == ["ready"] }, "an unreachable host was not retried: \(states)")
+        XCTAssertTrue(wait(4) { states == ["ready"] }, "an unreachable host was not retried: \(states)")
         XCTAssertFalse(unsupported, "an unreachable host was taken for an old session layer")
     }
 }
