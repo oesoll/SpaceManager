@@ -180,7 +180,7 @@ final class SessionStageDirector {
         switch next {
         case "ready", "tmux":
             if stage.live == nil { open() }
-            else if stage.isCovered && previous != next { stage.revealWhenQuiet() }
+            else if stage.isCovered && previous != next { stage.revealWhenQuiet(patience: blankPatience) }
         case "waking":
             stage.caption = nil
             stage.setLook(.waking)
@@ -243,8 +243,7 @@ final class SessionStageDirector {
         if state == "ready" || state == "tmux" {
             // No old screen to protect on a fresh, already-ready attach. Show the
             // first nonempty frame; waking/reconnecting still requires quiet.
-            if firstReadyFrame { stage.revealWhenQuiet(after: 0) }
-            else { stage.revealWhenQuiet() }
+            stage.revealWhenQuiet(after: firstReadyFrame ? 0 : 0.2, patience: blankPatience)
         }
         // 얼린 화면 아래에서 다시 붙는 중(가려졌다 다시 봄): 오래 걸리면 깨울 때와 같은 "연결 중" 모습.
         if stage.isCovered && stage.look == .clear { scheduleConnectingLook() }
@@ -338,9 +337,14 @@ final class SessionStageDirector {
         onReconnecting(false)
     }
 
+    // Local attach may already be reading a key on a blank terminal. A remote state
+    // heartbeat, in contrast, does not prove the separate SSH transport is up.
+    private var blankPatience: TimeInterval {
+        ReconnectPolicy.blankPatience(local: Self.split(target).host == PeerDirectory.shared.localHostName)
+    }
+
     private func watchRecoveryPresentation(of view: GhosttyTerminalView) {
-        // Match the stage's original patience limit. An attached TUI may wait
-        // for input on a blank screen; rendered text is not a readiness protocol.
+        let patience = blankPatience
         let started = ProcessInfo.processInfo.systemUptime
         var firstOutput: Date?
         var lastText: String?
@@ -358,7 +362,7 @@ final class SessionStageDirector {
                 let settled = hasOutput && (now.timeIntervalSince(lastChange) >= 0.2 ||
                     firstOutput.map { now.timeIntervalSince($0) >= 0.8 } == true)
                 let waitedForBlank = (self.state == "ready" || self.state == "tmux") &&
-                    ProcessInfo.processInfo.systemUptime - started >= 30
+                    ProcessInfo.processInfo.systemUptime - started >= patience
                 guard view.isProcessRunning, settled || waitedForBlank, !view.processHasExited else { return }
                 // Ghostty may focus the replacement to replay buffered keys.
                 // Do not steal focus back if the user has moved to another pane.

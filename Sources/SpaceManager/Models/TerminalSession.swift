@@ -478,7 +478,12 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 /// itself, so this cannot spend quota. A closed pane is not retried (cleanup stops it first).
 /// Retries back off while a host sleeps.
 enum ReconnectPolicy {
+    static func blankPatience(local: Bool) -> TimeInterval { local ? 1.5 : 30 }
+
     static func delay(attempt: Int, connectedFor: TimeInterval) -> TimeInterval {
-        min(30, 3 * pow(2, Double(connectedFor >= 30 ? 0 : min(4, max(0, attempt)))))
+        // A dropped viewer often still has a healthy holder. Try it once promptly; an
+        // unreachable host still backs off and a stable connection resets the budget.
+        let delays: [TimeInterval] = [0.25, 1, 3, 6, 12, 24, 30]
+        return delays[connectedFor >= 30 ? 0 : min(delays.count - 1, max(0, attempt))]
     }
 }

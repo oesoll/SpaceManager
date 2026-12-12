@@ -44,9 +44,11 @@ final class RemoteReconnectTests: XCTestCase {
     /// 멈추거나 잠들어도 끝나지 않고 기다리므로, 끝났다면 밖에서 끊긴 것이다 — 맥이 잠든 사이 ssh(255),
     /// SEOL이 쿼타 때문에 세션을 껐을 때 죽은 프로세스(11/01). 다시 붙어도 키를 누르기 전엔 세션이 시작되지 않는다.
     func testAgentPaneBacksOffAndRecoversAfterStableConnection() {
-        let delays = (0...6).map { ReconnectPolicy.delay(attempt: $0, connectedFor: 1) }
-        XCTAssertEqual(delays, [3, 6, 12, 24, 30, 30, 30])
-        XCTAssertEqual(ReconnectPolicy.delay(attempt: 6, connectedFor: 3600), 3)
+        XCTAssertEqual(ReconnectPolicy.blankPatience(local: false), 30) // SSH may not be ready yet
+        XCTAssertLessThan(ReconnectPolicy.blankPatience(local: true), 2)
+        let delays = (0...7).map { ReconnectPolicy.delay(attempt: $0, connectedFor: 1) }
+        XCTAssertEqual(delays, [0.25, 1, 3, 6, 12, 24, 30, 30])
+        XCTAssertEqual(ReconnectPolicy.delay(attempt: 6, connectedFor: 3600), 0.25)
     }
 
     /// 터미널은 패널 명령을 login으로 감싸고 login은 종료 코드를 삼킨다. 감싼 명령은 ssh 자리의 진짜 코드를

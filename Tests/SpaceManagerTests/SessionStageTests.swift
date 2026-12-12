@@ -80,7 +80,7 @@ final class SessionStageTests: XCTestCase {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
         let session = TerminalSession(name: "qa", workingDirectory: NSHomeDirectory(),
-                                      attachment: .agent(name: "qa", host: "mac", agent: nil))
+                                      attachment: .agent(name: "qa", host: PeerDirectory.shared.localHostName, agent: nil))
         let director = try XCTUnwrap(session.stageDirector)
         SessionStateHub.stopAll()   // 시험마다 가짜 세션 층이 바뀐다
         director.sessionLayer = dir + "/sm-session"
@@ -94,8 +94,13 @@ final class SessionStageTests: XCTestCase {
         }
         window.contentView = NSHostingView(rootView: AgentTerminalView(session: session)
             .environmentObject(TerminalLayoutTransition()))
-        window.level = .floating
-        window.orderFrontRegardless()
+        if ProcessInfo.processInfo.environment["SM_RECONNECT_QA_DIR"] == nil {
+            window.alphaValue = 0 // Exercise real PTYs without floating a test window over the desktop.
+            window.orderBack(nil)
+        } else {
+            window.level = .floating
+            window.orderFrontRegardless()
+        }
         defer { session.cleanup(force: true); window.close() }
         let stage = director.stage
         func capture(_ name: String) throws {
@@ -113,12 +118,12 @@ final class SessionStageTests: XCTestCase {
         }
 
         // 1. 잠든 패널을 본다: 마지막 화면 + 막, 그 아래에서 깨우는 attach(--no-screen).
-        try XCTUnwrap(wait(5) { director.isActive } ? director : nil, "the presented SwiftUI host did not activate its stage")
+        _ = try XCTUnwrap(wait(5) { director.isActive } ? director : nil, "the presented SwiftUI host did not activate its stage")
         XCTAssertTrue(wait(5) { (stage.scene?.readText(lastLines: 5) ?? "").contains("LAST SCREEN") },
                       "the sleeping pane does not show its last screen")
         XCTAssertTrue(stage.isCovered)
         XCTAssertTrue(wait(5) { get("count") == "1" }, "looking at it did not open an attach to wake it")
-        XCTAssertTrue(get("args").contains("--no-screen"), get("args"))
+        XCTAssertTrue(wait(2) { get("args").contains("--no-screen") }, get("args"))
         XCTAssertEqual(stage.look, .waking)
         // 깨는 동안 친 키는 붙잡힌다.
         window.makeFirstResponder(stage)
@@ -168,10 +173,15 @@ final class SessionStageTests: XCTestCase {
         director.apply("ready")
         director.apply("ready")
         XCTAssertNil(stage.live, "ready heartbeats must not bypass reconnect backoff")
-        director.systemDidWake()
-        director.reconnectNow()
-        director.reconnectNow()
+        let retryAt = ProcessInfo.processInfo.systemUptime
+        if blankReplacement {
+            director.systemDidWake()
+            director.reconnectNow()
+            director.reconnectNow()
+        }
         XCTAssertTrue(wait(8) { get("count") == "3" }, "it did not attach again")
+        let retrySeconds = ProcessInfo.processInfo.systemUptime - retryAt
+        if !blankReplacement { XCTAssertLessThan(retrySeconds, 2, "first retry waited for offline backoff") }
         let candidate = try XCTUnwrap(stage.live)
         director.apply("ready")
         director.systemDidWake()
@@ -190,8 +200,11 @@ final class SessionStageTests: XCTestCase {
             XCTAssertTrue((candidate.readText(lastLines: 5) ?? "").isEmpty)
             XCTAssertEqual(get("first-key"), "", "the still-covered replacement must not receive the held key yet")
         }
-        XCTAssertTrue(wait(blankReplacement ? 33 : 6) { !stage.isCovered && !session.isReconnecting },
+        XCTAssertTrue(wait(6) { !stage.isCovered && !session.isReconnecting },
                       "a ready but blank replacement must not wait indefinitely for output")
+        let recoveredSeconds = ProcessInfo.processInfo.systemUptime - retryAt
+        print("attach QA blank=\(blankReplacement) retry=\(retrySeconds)s revealed=\(recoveredSeconds)s")
+        XCTAssertLessThan(recoveredSeconds, 5, "waiting for input on an already-ready terminal")
         XCTAssertTrue(session.terminalView === candidate)
         XCTAssertTrue(window.firstResponder === candidate)
         if blankReplacement {
