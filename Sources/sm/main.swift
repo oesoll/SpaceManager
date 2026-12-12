@@ -302,8 +302,6 @@ func remoteAlias(forHost host: String) -> String {
 
 // MARK: - 워크스페이스(사이드바와 배치를 함께)
 
-struct SidebarEntry { let id: String; let window: String; let name: String; let layout: String; let host: String; let alias: String; let selected: Bool }
-
 func sidebarEntries() -> [SidebarEntry]? {
     guard let rows = askAppIfRunning("ws.list") as? [[String: Any]] else { return nil }
     return rows.map { w in
@@ -313,16 +311,6 @@ func sidebarEntries() -> [SidebarEntry]? {
                             alias: alias, selected: w["selected"] as? Bool ?? false)
     }
 }
-
-/// 사이드바 항목 하나: `--ws` 값(saengjon, flat@arch), 배치 이름, SEOL이 부르는 이름(인체안내서) 무엇으로든.
-func findSidebar(_ ref: String, in entries: [SidebarEntry]) -> SidebarEntry? {
-    let parts = ref.split(separator: "@", maxSplits: 1).map(String.init)
-    if parts.count == 2 { return entries.first { $0.layout == parts[0] && $0.host == layerHost(forAlias: parts[1]) } }
-    return entries.first { $0.layout == ref } ?? entries.first { $0.name == ref }
-        ?? entries.first { $0.name.lowercased() == ref.lowercased() } ?? entries.first { $0.id.lowercased().hasPrefix(ref.lowercased()) && ref.count >= 4 }
-}
-
-func wsRef(_ e: SidebarEntry) -> String { e.host == "mac" ? e.layout : e.layout + "@" + e.host }
 
 func requireSidebar(_ ref: String) -> (SidebarEntry, [SidebarEntry]) {
     guard let entries = sidebarEntries() else { fail("sm 앱이 꺼져 있다 — 사이드바는 앱이 켜져 있어야 바꾼다 (open -a SpaceManager)") }
@@ -349,25 +337,19 @@ func appCall(_ command: String, _ args: [String: Any]) -> Any {
     catch { fail("\(error)") }
 }
 
-func removeWorkspace(_ ref: String, json: Bool) -> Never {
-    let entries = sidebarEntries()
-    let entry = entries.flatMap { findSidebar(ref, in: $0) }
-    let target = entry.map(wsRef) ?? ref
-    let removed = runLayer(["ws", "rm", target, "--no-app", "--json"])
-    let layer = (try? JSONSerialization.jsonObject(with: removed.out)) as? [String: Any]
-    if removed.status != 0 && entry == nil {
-        fail(removed.err.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "sm: ", with: "")
-             + (entries == nil ? "" : " — 사이드바에도 없다 (sm ws)"))
-    }
-    if let entry { _ = appCall("ws.delete", ["ws": entry.id, "window": entry.window]) }
-    let sessions = layer?["sessions"] as? [String] ?? []
+func removeWorkspace(_ ref: String, json: Bool, sidebarOnly: Bool = false) -> Never {
+    let result: WorkspaceRemoval
+    do { result = try performRemoval(ref, entries: sidebarEntries(), sidebarOnly: sidebarOnly) }
+    catch let error as CLIError { fail(error.message) }
+    catch { fail("\(error)") }
+    let (target, entry, sessions) = (result.target, result.entry, result.sessions)
     if json {
-        let value: [String: Any] = ["ws": target, "layout_removed": removed.status == 0, "sidebar_removed": entry != nil, "sessions": sessions]
+        let value: [String: Any] = ["ws": target, "layout_removed": result.layoutRemoved, "sidebar_removed": entry != nil, "sessions": sessions]
         let data = (try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])) ?? Data()
         print(String(decoding: data, as: UTF8.self)); exit(0)
     }
     var line = "지움: \(target)"
-    line += removed.status == 0 ? " · 배치" : " · (배치는 없었다)"
+    if !sidebarOnly { line += result.layoutRemoved ? " · 배치" : " · (배치는 없었다)" }
     line += entry != nil ? " · 사이드바" : ""
     if !sessions.isEmpty { line += " — 세션은 뒤에서 계속 돈다: " + sessions.joined(separator: ", ") + " (끝내려면 sm stop NAME)" }
     print(line)
@@ -516,6 +498,9 @@ case "ws":
         var args = [layoutName, "--cwd", path]
         if let host, !["local", "none", "-"].contains(host) { args += ["--host", host] }
         newWorkspace(args, json: wantsJSON)
+    case "sidebar-remove":
+        guard rest.count == 2 else { fail("usage: sm ws sidebar-remove NAME@HOST") }
+        removeWorkspace(rest[1], json: wantsJSON, sidebarOnly: true)
     case "rm", "remove", "delete":
         guard rest.count == 2 else { fail("usage: sm ws rm WS   (세션은 끝나지 않는다 — 끝내려면 sm stop NAME)") }
         removeWorkspace(rest[1], json: wantsJSON)

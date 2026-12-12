@@ -193,76 +193,70 @@ enum ControlCommands {
         }
     }
 
-    /// `sm show` from an agent in a Fine tab: a session no screen shows yet opens as a Fine tab under the caller's,
-    /// so a successor lands where its predecessor was. One an sm pane already shows still comes forward in sm.
-    private static func revealBeside(fineTab: String, _ target: String, focus wantsFocus: Bool,
-                                     completion: @escaping (ControlResponse) -> Void) {
-        SessionLayer.run(["where", target, "--json"]) { result in
-            let found = (try? result.get()).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            let name = found?["name"] as? String ?? target, host = found?["host"] as? String
-            let inPane = found?["pane"] is String || LayoutDirectory.shared.layouts.values.contains { layout in
-                layout.panes.keys.contains { pane in
-                    guard let agent = layout.agent(inPane: pane) else { return false }
-                    return agent.name == name && (host == nil || agent.host == host)
-                }
-            }
-            guard !inPane, found != nil else { return revealInSM(target, focus: wantsFocus, completion: completion) }
-            FineControl.request("tab.attach", ["name": target, "parent": fineTab, "focus": wantsFocus]) { reply in
-                switch reply {
-                case .ok(let row): completion(.ok(["name": target, "fineTab": (row as? [String: Any])?["id"] ?? NSNull()]))
-                case .failed(let message): completion(.error(message))
-                case .unreachable: revealInSM(target, focus: wantsFocus, completion: completion)
-                }
-            }
+    /// Fine has already checked for an existing tab. Resolve once, including Fine's unreachable fallback.
+    private static func reveal(_ target: String, fineTab: String?, focus wantsFocus: Bool,
+                               completion: @escaping (ControlResponse) -> Void) {
+        struct Location: Decodable {
+            let name: String
+            let host: String
+            let workspace: String?
+            let pane: String?
         }
-    }
-
-    /// sm 패널에서 세션을 연다. 어디 있는지는 세션 층이 안다(원격도, 이름의 대소문자도 맞춰 준다).
-    /// `focus`: also bring sm to the front and take the keyboard. Off when an agent asks (`sm show` from an agent's
-    /// shell): the pane comes forward inside its window, but SEOL's current app and typing stay (11/06 SEOL "화면
-    /// 포커스를 가로채는게 별로야"). A notch click and SEOL's own `sm show` keep it on.
-    private static func revealInSM(_ target: String, focus wantsFocus: Bool = true, completion: @escaping (ControlResponse) -> Void) {
         SessionLayer.run(["where", target, "--json"]) { result in
             switch result {
             case .failure(let failure):
                 completion(.error(failure.message))
             case .success(let data):
-                guard let found = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let name = found["name"] as? String, let host = found["host"] as? String else {
+                guard let found = try? JSONDecoder().decode(Location.self, from: data) else {
                     completion(.error("sm-session where: unexpected answer")); return
                 }
-                // 세션 층은 자기 기기의 배치만 안다. 다른 기기 워크스페이스에 `NAME@HOST`로 넣은 칸은 앱이 아는 배치에서 찾는다.
-                let elsewhere = LayoutDirectory.shared.layouts.values.lazy.compactMap { layout in
-                    layout.panes.keys.first { pane in
-                        guard let agent = layout.agent(inPane: pane) else { return false }
-                        return agent.name == name && agent.host == host
-                    }.map { (layout: layout, pane: $0) }
-                }.first
-                guard let layoutWorkspace = (found["workspace"] as? String) ?? elsewhere?.layout.workspace else {
-                    completion(.error("\(name)@\(host) is not in any workspace")); return
-                }
-                let onOwner = found["workspace"] is String
-                let key = LayoutDirectory.key(workspace: layoutWorkspace, host: onOwner ? host : elsewhere?.layout.host ?? host)
-                // 그 워크스페이스를 이미 보여 주는 창 → 앞에 있는 창 → 그 워크스페이스를 가진 아무 창.
-                let windows = liveWindows()
-                let holding = windows.compactMap { entry in
-                    entry.state.workspaces.first { entry.state.layoutKey(for: $0) == key }.map { (entry, $0) }
-                }
-                let chosen = holding.first { $0.0.state.selectedWorkspace?.id == $0.1.id }
-                    ?? holding.first { $0.0.window?.isKeyWindow == true } ?? holding.first
-                guard let (entry, workspace) = chosen else {
-                    completion(.error("no sm window has workspace \(key) — add it with sm ws add")); return
-                }
-                if wantsFocus { focus(entry) }
-                entry.state.reveal(session: name, in: workspace, layoutKey: key,
-                                   pane: found["pane"] as? String ?? (onOwner ? nil : elsewhere?.pane)) { outcome in
-                    switch outcome {
-                    case .failure(let failure): completion(.error(failure.message))
-                    case .success(let place):
-                        completion(.ok(["name": name, "host": host, "workspace": layoutWorkspace, "tab": place.tab,
-                                        "pane": place.pane, "window": entry.state.windowStateId.uuidString]))
+                let session = RevealTarget(name: found.name, host: found.host)
+                // A just-attached cross-host pane may not have reached the file watcher yet.
+                LayoutDirectory.shared.reloadLocal {
+                    let route = session.route(ownerWorkspace: found.workspace, ownerPane: found.pane,
+                                              layouts: LayoutDirectory.shared.layouts, fineTab: fineTab)
+                    switch route {
+                    case .sm(let place):
+                        revealInSM(session, at: place, focus: wantsFocus, completion: completion)
+                    case .fine(let parent, let fallback):
+                        let address = session.attachment(on: PeerDirectory.shared.localHostName)
+                        FineControl.request("tab.attach", ["name": address, "parent": parent, "focus": wantsFocus]) { reply in
+                            switch reply {
+                            case .ok(let row):
+                                completion(.ok(["name": target, "fineTab": (row as? [String: Any])?["id"] ?? NSNull()]))
+                            case .failed(let message): completion(.error(message))
+                            case .unreachable:
+                                revealInSM(session, at: fallback, focus: wantsFocus, completion: completion)
+                            }
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    private static func revealInSM(_ session: RevealTarget, at place: RevealTarget.Placement?, focus wantsFocus: Bool,
+                                   completion: @escaping (ControlResponse) -> Void) {
+        guard let place else {
+            completion(.error("\(session.name)@\(session.host) is not in any workspace")); return
+        }
+        let key = place.key
+        // 그 워크스페이스를 이미 보여 주는 창 → 앞에 있는 창 → 그 워크스페이스를 가진 아무 창.
+        let holding = liveWindows().compactMap { entry in
+            entry.state.workspaces.first { entry.state.layoutKey(for: $0) == key }.map { (entry, $0) }
+        }
+        let chosen = holding.first { $0.0.state.selectedWorkspace?.id == $0.1.id }
+            ?? holding.first { $0.0.window?.isKeyWindow == true } ?? holding.first
+        guard let (entry, workspace) = chosen else {
+            completion(.error("no sm window has workspace \(key) — add it with sm ws add")); return
+        }
+        if wantsFocus { focus(entry) }
+        entry.state.reveal(session: session, in: workspace, layoutKey: key, pane: place.pane, focus: wantsFocus) { outcome in
+            switch outcome {
+            case .failure(let failure): completion(.error(failure.message))
+            case .success(let shown):
+                completion(.ok(["name": session.name, "host": session.host, "workspace": place.workspace, "tab": shown.tab,
+                                "pane": shown.pane, "window": entry.state.windowStateId.uuidString]))
             }
         }
     }
@@ -331,10 +325,8 @@ enum ControlCommands {
                         case .unreachable: completion(.error("Fine did not answer"))
                         }
                     }
-                } else if let fineTab = r.string("fineTab") {
-                    revealBeside(fineTab: fineTab, target, focus: wantsFocus, completion: completion)
                 } else {
-                    revealInSM(target, focus: wantsFocus, completion: completion)
+                    reveal(target, fineTab: r.string("fineTab"), focus: wantsFocus, completion: completion)
                 }
             }
             return true

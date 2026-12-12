@@ -188,7 +188,7 @@ final class WarmSelectionTests: XCTestCase {
         // Enter the old view's responder path and the same selector used by ⌘1
         // without giving the queued responder request a run-loop turn.
         window.recordResponders = true
-        state.reveal(session: "held", in: workspace, layoutKey: key, pane: "b") { _ in }
+        state.reveal(session: RevealTarget(name: "held", host: host), in: workspace, layoutKey: key, pane: "b") { _ in }
         state.selectTab(at: 0)
         XCTAssertEqual(state.displayedTab(of: initial)?.id, "one")
         try until("older focus reached session layer") { FileManager.default.fileExists(atPath: oldStarted.path) }

@@ -5,7 +5,8 @@ import Foundation
 extension AppState {
     /// 이 창에서 그 워크스페이스를 고르고, 그 세션이 보이는 패널로 포커스와 키를 옮긴다. 어느 패널에도 없으면
     /// 새 탭에 붙인다. 원격 배치는 고른 뒤에야 따라오기 시작하므로, 배치가 들어올 때까지 잠깐 기다린다.
-    func reveal(session name: String, in workspace: Workspace, layoutKey key: String, pane hint: String?,
+    func reveal(session target: RevealTarget, in workspace: Workspace, layoutKey key: String, pane hint: String?,
+                focus wantsFocus: Bool = true,
                 completion: @escaping (Result<(tab: String, pane: String), SessionLayer.Failure>) -> Void) {
         if selectedWorkspace?.id != workspace.id { selectWorkspace(workspace) }
         let deadline = Date().addingTimeInterval(8)
@@ -20,10 +21,6 @@ extension AppState {
             finished = true
             completion(result)
         }
-        func paneShowing(in layout: WorkspaceLayout) -> String? {
-            if let hint, layout.panes[hint] != nil { return hint }
-            return layout.panes.first { $0.value.session?.caseInsensitiveCompare(name) == .orderedSame }?.key
-        }
         func attempt() {
             guard !finished else { return }
             guard selectedWorkspace?.id == workspace.id else {
@@ -31,20 +28,29 @@ extension AppState {
                 return
             }
             if let layout = LayoutDirectory.shared.layouts[key] {
-                if let pane = paneShowing(in: layout), let tab = layout.tab(containing: pane) {
+                if let pane = target.pane(in: layout, hint: hint), let tab = layout.tab(containing: pane) {
                     focusLayoutPane(pane, in: layout)
-                    let terminal = layoutTerminals.session(for: pane, in: layout, workspace: workspace)
-                    // 다른 탭이었다면 그 탭이 앞에 나온 다음 차례에 키를 받는다(숨은 탭의 터미널은 키를 받지 않는다).
-                    terminal.focusTerminal { self.mayFocusLayoutTab(tab.id, workspaceID: workspace.id, layoutKey: key, pane: pane) }
+                    // Agent requests select the pane inside sm without requesting keyboard focus.
+                    if wantsFocus {
+                        let terminal = layoutTerminals.session(for: pane, in: layout, workspace: workspace)
+                        terminal.focusTerminal {
+                            guard let current = LayoutDirectory.shared.layouts[key],
+                                  target.pane(in: current, hint: pane) == pane else { return false }
+                            return self.mayFocusLayoutTab(tab.id, workspaceID: workspace.id, layoutKey: key, pane: pane)
+                        }
+                    }
                     finish(.success((tab.id, pane)))
                     return
                 }
                 if !reloaded {
                     reloaded = true
-                    LayoutDirectory.shared.reloadLocal()
-                } else if !openedTab {
+                    LayoutDirectory.shared.reloadLocal { attempt() }
+                    return
+                }
+                if !openedTab {
                     openedTab = true
-                    runLayoutCommand(["tab", "new", "--focus", "--attach", name], layout: layout) { result in
+                    let address = target.attachment(on: layout.host)
+                    runLayoutCommand(["tab", "new", "--focus", "--attach", address], layout: layout) { result in
                         // "이미 보인다": 세션 층에는 그 칸이 있다 — 앱의 배치가 따라오면 아래에서 찾는다.
                         if case .failure(let failure) = result, !failure.message.contains("already shown") {
                             finish(.failure(failure))
@@ -54,7 +60,7 @@ extension AppState {
                 }
             }
             guard Date() < deadline else {
-                finish(.failure(.init(message: "\(key)의 배치에서 \(name) 패널을 찾지 못했습니다")))
+                finish(.failure(.init(message: "\(key)의 배치에서 \(target.name)@\(target.host) 패널을 찾지 못했습니다")))
                 return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: attempt)
@@ -66,15 +72,13 @@ extension AppState {
     /// 해당 에이전트가 속한 곳을 찾아 패널로 바로 이동한다.
     @discardableResult
     func revealPeerAgent(_ agent: PeerAgent) -> Bool {
+        let target = RevealTarget(name: agent.name, host: agent.host)
         // 1) 이미 배치의 어느 패널에 올라가 있는 경우
         for workspace in workspaces {
             let key = layoutKey(for: workspace)
             if let layout = LayoutDirectory.shared.layouts[key],
-               let pane = layout.panes.first(where: { paneID, _ in
-                   guard let found = layout.agent(inPane: paneID) else { return false }
-                   return found.name.caseInsensitiveCompare(agent.name) == .orderedSame && found.host == agent.host
-               })?.key {
-                reveal(session: agent.name, in: workspace, layoutKey: key, pane: pane) { _ in }
+               let pane = target.pane(in: layout) {
+                reveal(session: target, in: workspace, layoutKey: key, pane: pane) { _ in }
                 return true
             }
         }
@@ -95,7 +99,7 @@ extension AppState {
         }
         if let workspace = matched {
             let key = layoutKey(for: workspace)
-            reveal(session: agent.name, in: workspace, layoutKey: key, pane: nil) { _ in }
+            reveal(session: target, in: workspace, layoutKey: key, pane: nil) { _ in }
             return true
         }
         return false

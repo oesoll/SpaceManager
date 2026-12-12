@@ -70,7 +70,7 @@ final class LayoutDirectory: ObservableObject {
     }
 
     /// 명령을 부른 직후 결과를 기다리지 않고 다시 읽는다(로컬). 원격은 watch가 곧 보낸다.
-    func reloadLocal() {
+    func reloadLocal(completion: (() -> Void)? = nil) {
         let folder = folder
         queue.async { [weak self] in
             let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
@@ -79,7 +79,10 @@ final class LayoutDirectory: ObservableObject {
                 guard let data = try? Data(contentsOf: file), let layout = try? WorkspaceLayout.decode(data) else { continue }
                 found[Self.key(workspace: layout.workspace, host: layout.host)] = layout
             }
-            DispatchQueue.main.async { self?.mergeLocal(found) }
+            DispatchQueue.main.async {
+                self?.mergeLocal(found)
+                completion?()
+            }
         }
     }
 

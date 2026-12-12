@@ -51,7 +51,8 @@ final class RevealTests: XCTestCase {
 
     private func reveal(_ name: String, pane: String? = nil) -> Result<(tab: String, pane: String), SessionLayer.Failure>? {
         var outcome: Result<(tab: String, pane: String), SessionLayer.Failure>?
-        appState.reveal(session: name, in: workspace, layoutKey: key, pane: pane) { outcome = $0 }
+        let target = RevealTarget(name: name, host: PeerDirectory.shared.localHostName)
+        appState.reveal(session: target, in: workspace, layoutKey: key, pane: pane) { outcome = $0 }
         let deadline = Date().addingTimeInterval(10)
         while outcome == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         return outcome
