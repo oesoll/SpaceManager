@@ -10,7 +10,7 @@ struct HarnessIcon: View {
         if let shape = HarnessGlyph(kind: kind) {
             shape.fill(style: FillStyle(eoFill: true))
         } else {
-            Image(systemName: "terminal")
+            Image(systemName: kind == "freehand" ? "scribble.variable" : "terminal")
                 .resizable()
                 .scaledToFit()
         }

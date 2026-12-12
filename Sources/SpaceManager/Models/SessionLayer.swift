@@ -59,6 +59,9 @@ enum SessionLayer {
         switch spec.engine {
         case .claude:
             args += ["--model", spec.modelID, "--effort", spec.effort.rawValue]
+        case .freehand:
+            if !spec.modelID.isEmpty { args += ["--model", spec.modelID] }
+            args += ["--effort", spec.effort.rawValue]
         case .codex:
             args += ["-m", spec.modelID, "-c", "model_reasoning_effort=\(spec.effort.rawValue)"]
         }

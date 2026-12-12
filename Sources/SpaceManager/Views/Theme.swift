@@ -133,6 +133,7 @@ enum HarnessTint {
     static func background(for kind: String?) -> NSColor {
         switch kind {
         case "claude": Chrome.dynamic(dark: 0x3b2720, light: 0xf7e7e0)
+        case "freehand": Chrome.dynamic(dark: 0x2b2642, light: 0xeee9fc)
         case "codex": Chrome.dynamic(dark: 0x1f302c, light: 0xe1f2ec)
         default: Chrome.badgeFill
         }
@@ -141,6 +142,7 @@ enum HarnessTint {
     static func foreground(for kind: String?) -> NSColor {
         switch kind {
         case "claude": Chrome.dynamic(dark: 0xe89a78, light: 0xb8532a)
+        case "freehand": Chrome.dynamic(dark: 0xc1adff, light: 0x6543a4)
         case "codex": Chrome.dynamic(dark: 0x7bcbb4, light: 0x1b7a5e)
         default: Chrome.textSecondary
         }

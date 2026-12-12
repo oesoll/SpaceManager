@@ -12,7 +12,7 @@ extension TeamKind.Role {
     }
 
     func displayModel(claudeModels: [AgentModelChoice], codexModels: [AgentModelChoice]) -> String {
-        let catalog = kind == "claude" ? claudeModels : kind == "codex" ? codexModels : []
+        let catalog = kind == "claude" ? claudeModels : ["codex", "freehand"].contains(kind) ? codexModels : []
         if let match = catalog.first(where: { $0.id == model }) { return match.name }
         if let match = Self.agyModels.first(where: { $0.id == model }) { return match.name }
         return displayModel
@@ -29,10 +29,11 @@ extension TeamKind.Role {
     }
 
     /// Harnesses a team member can run on. agy is only offered here: orch starts it, while sm's single-agent
-    /// picker (AgentEngine) launches claude and codex only.
+    /// picker (AgentEngine) launches Claude, Codex and Freehand.
     static let kinds: [(kind: String, title: String, model: String, effort: String)] = [
         ("claude", "Claude", "sonnet", "high"),
         ("codex", "Codex", "gpt-6.2-sol", "high"),
+        ("freehand", "Freehand", "gpt-6.2-sol", "high"),
         ("agy", "agy", "gemini-4-carbon-high", ""),
     ]
 
@@ -147,9 +148,9 @@ private struct MemberEditorRow: View {
     private var effortChoices: [AgentEffort] {
         let catalog = role.kind == "claude" ? claudeModels : codexModels
         if let match = catalog.first(where: { $0.id == role.model }), !match.efforts.isEmpty {
-            return match.efforts
+            return role.kind == "freehand" ? match.efforts.filter { $0 != .ultra } : match.efforts
         }
-        return role.kind == "codex" ? [.low, .medium, .high, .xhigh] : AgentEffort.allCases
+        return ["codex", "freehand"].contains(role.kind) ? [.low, .medium, .high, .xhigh] : AgentEffort.allCases
     }
 
     var body: some View {

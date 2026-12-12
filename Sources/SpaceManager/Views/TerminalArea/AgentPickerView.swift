@@ -46,7 +46,7 @@ struct AgentPickerView: View {
 
     private var selectedMode: Mode { showsShell ? .shell : .engine(engine) }
     private var activeDirectory: String { showsShell ? shellDirectory : harnessDirectory }
-    private var models: [AgentModelChoice] { engine == .claude ? context.claudeModels : context.codexModels }
+    private var models: [AgentModelChoice] { context.choices(for: engine) }
     private var model: AgentModelChoice? { models.first { $0.id == modelID } ?? models.first }
     private var trimmedName: String { name.trimmingCharacters(in: .whitespaces) }
     private var canOpen: Bool { showsShell || (!trimmedName.isEmpty && model != nil) }
@@ -340,7 +340,7 @@ struct AgentPickerView: View {
     private func select(_ candidate: AgentEngine) {
         guard candidate != engine else { return }
         engine = candidate
-        let list = candidate == .claude ? context.claudeModels : context.codexModels
+        let list = context.choices(for: candidate)
         modelID = list.first?.id ?? ""
         constrainEffort()
         if !nameEdited { name = suggestName(candidate) }
@@ -369,6 +369,18 @@ final class AgentPickerContext: ObservableObject {
     @Published var isLaunching = false
     @Published var error: String?
 
+    func choices(for engine: AgentEngine) -> [AgentModelChoice] {
+        switch engine {
+        case .claude: return claudeModels
+        case .codex: return codexModels
+        case .freehand:
+            let levels: [AgentEffort] = [.low, .medium, .high, .xhigh, .max]
+            return [AgentModelChoice(id: "", name: "Freehand 기본", efforts: levels)] + codexModels.map {
+                AgentModelChoice(id: $0.id, name: $0.name, efforts: $0.efforts.filter(levels.contains))
+            }
+        }
+    }
+
     init(claudeModels: [AgentModelChoice], codexModels: [AgentModelChoice], backgroundSessions: [AgentPickerSession] = []) {
         self.claudeModels = claudeModels
         self.codexModels = codexModels
@@ -377,9 +389,9 @@ final class AgentPickerContext: ObservableObject {
 }
 
 enum AgentEngine: String, CaseIterable, Identifiable, Codable {
-    case claude, codex
+    case claude, codex, freehand
     var id: String { rawValue }
-    var title: String { self == .claude ? "Claude" : "Codex" }
+    var title: String { self == .freehand ? "Freehand" : (self == .claude ? "Claude" : "Codex") }
 }
 
 struct AgentModelChoice: Identifiable, Equatable {
