@@ -44,9 +44,14 @@ class AppState: ObservableObject {
         if discardRequestedState, let requestedWindowStateId {
             sharedStorage.removeWindowState(id: requestedWindowStateId)
         }
-        let claimed: WindowState?
+        var claimed: WindowState?
         if let requestedWindowStateId, !discardRequestedState {
             claimed = sharedStorage.claimWindowState(id: requestedWindowStateId)
+            // 떠 있는 창이 하나도 없을 때 여는 새 창(⌘N, Dock)은 마지막에 닫은 창을 이어받는다.
+            if claimed == nil, sharedStorage.claimedCount == 0,
+               !sharedStorage.containsWindowState(id: requestedWindowStateId) {
+                claimed = sharedStorage.claimLastClosedWindowState(as: requestedWindowStateId)
+            }
         } else {
             // scene value가 없던 구 버전/최초 기본 창만 순번 migration을 거친다.
             claimed = sharedStorage.claimNextWindowState()
@@ -82,10 +87,10 @@ class AppState: ObservableObject {
 
     deinit {
         WorkspaceWindowRegistry.shared.unregister(self)
-        // 창이 닫히면 그 창의 상태를 제거. 앱 종료 시에는 유지해야 하므로 가드
-        // (macOS는 종료 시 deinit을 보장하지 않지만, 호출되는 경우를 방어)
+        // 창이 닫히면 그 창을 닫은 창으로 적어 둔다(빈 창은 지운다). 앱 종료 때 떠 있던 창은 그대로 두어야
+        // 하므로 가드 (macOS는 종료 시 deinit을 보장하지 않지만, 호출되는 경우를 방어)
         if !AppTermination.isTerminating {
-            WorkspaceStorage.shared.removeWindowState(id: windowStateId)
+            WorkspaceStorage.shared.closeWindowState(id: windowStateId)
         }
     }
 

@@ -46,7 +46,7 @@ struct AgentPickerView: View {
 
     private var selectedMode: Mode { showsShell ? .shell : .engine(engine) }
     private var activeDirectory: String { showsShell ? shellDirectory : harnessDirectory }
-    private var models: [AgentModelChoice] { engine == .claude ? context.claudeModels : context.codexModels }
+    private var models: [AgentModelChoice] { context.models(for: engine) }
     private var model: AgentModelChoice? { models.first { $0.id == modelID } ?? models.first }
     private var trimmedName: String { name.trimmingCharacters(in: .whitespaces) }
     private var canOpen: Bool { showsShell || (!trimmedName.isEmpty && model != nil) }
@@ -340,7 +340,7 @@ struct AgentPickerView: View {
     private func select(_ candidate: AgentEngine) {
         guard candidate != engine else { return }
         engine = candidate
-        let list = candidate == .claude ? context.claudeModels : context.codexModels
+        let list = context.models(for: candidate)
         modelID = list.first?.id ?? ""
         constrainEffort()
         if !nameEdited { name = suggestName(candidate) }
@@ -365,6 +365,7 @@ struct AgentPickerView: View {
 final class AgentPickerContext: ObservableObject {
     @Published var claudeModels: [AgentModelChoice]
     @Published var codexModels: [AgentModelChoice]
+    @Published var agyModels: [AgentModelChoice]
     @Published var backgroundSessions: [AgentPickerSession] = []
     @Published var isLaunching = false
     @Published var error: String?
@@ -372,14 +373,35 @@ final class AgentPickerContext: ObservableObject {
     init(claudeModels: [AgentModelChoice], codexModels: [AgentModelChoice], backgroundSessions: [AgentPickerSession] = []) {
         self.claudeModels = claudeModels
         self.codexModels = codexModels
+        self.agyModels = AgentModelCatalog.agyFallback()
         self.backgroundSessions = backgroundSessions
+        // agy lists its models over the network (`agy models`): the box opens with the fallback and swaps them in.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let agy = AgentModelCatalog.agy()
+            guard !agy.isEmpty else { return }
+            DispatchQueue.main.async { self?.agyModels = agy }
+        }
+    }
+
+    func models(for engine: AgentEngine) -> [AgentModelChoice] {
+        switch engine {
+        case .claude: claudeModels
+        case .codex: codexModels
+        case .agy: agyModels
+        }
     }
 }
 
 enum AgentEngine: String, CaseIterable, Identifiable, Codable {
-    case claude, codex
+    case claude, codex, agy
     var id: String { rawValue }
-    var title: String { self == .claude ? "Claude" : "Codex" }
+    var title: String {
+        switch self {
+        case .claude: "Claude"
+        case .codex: "Codex"
+        case .agy: "agy"
+        }
+    }
 }
 
 struct AgentModelChoice: Identifiable, Equatable {

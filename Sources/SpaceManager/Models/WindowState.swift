@@ -26,6 +26,9 @@ struct WindowState: Codable, Identifiable {
     /// optional로 두어 필드가 없던 구 JSON도 별도 migration 없이 읽는다.
     var isZoomed: Bool? = nil
     var isFullscreen: Bool? = nil
+    /// 사용자가 창을 닫은 때. 닫아도 워크스페이스 목록은 남겨 두었다가 창을 다시 열 때 돌려준다
+    /// (`WorkspaceStorage.closeWindowState`). nil이면 열려 있거나 앱 종료 때 떠 있던 창이다.
+    var closedAt: Date? = nil
 
     var isWorkspaceWindow: Bool { kind == nil || kind == "workspace" }
     var resolvedIsZoomed: Bool { isZoomed ?? false }

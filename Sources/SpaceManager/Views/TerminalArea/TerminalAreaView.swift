@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// 사이드바 오른쪽: 고른 워크스페이스의 탭(패널 카드들)이 창 아래 끝까지 내려오고, 아래 두 노치에 탭 칩과
-/// 화면 밖 에이전트 묶음이 선다(`BottomNotch`). 미리보기는 오른쪽 노치에서 위로 뜬다.
 struct TerminalAreaView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var layouts = LayoutDirectory.shared
@@ -9,10 +7,6 @@ struct TerminalAreaView: View {
     @StateObject private var preview = AgentPreview()
     @State private var notch = BottomNotch.none
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    /// 노치 안쪽 여백. 왼쪽은 칩이 카드 세로줄에 가깝게, 오른쪽은 노치 곡선에서 숨 쉴 만큼.
-    static let leadingInset: CGFloat = 4
-    static let trailingInset: CGFloat = 10
 
     private var layoutKey: String? {
         appState.selectedWorkspace.map { appState.layoutKey(for: $0) }
@@ -29,20 +23,6 @@ struct TerminalAreaView: View {
         reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 1.0)
     }
 
-    /// 워크스페이스가 바뀔 때 칩이 들어오는 쪽: 위 화면처럼 사이드바에서 아래면 아래에서, 위면 위에서.
-    @State private var lastWorkspaceIndex = 0
-    private var workspaceIndex: Int {
-        appState.workspaces.firstIndex { $0.id == appState.selectedWorkspace?.id } ?? 0
-    }
-    private var chipsEnter: AnyTransition {
-        guard !reduceMotion else { return .opacity }
-        let dy: CGFloat = workspaceIndex >= lastWorkspaceIndex ? 8 : -8
-        return .asymmetric(insertion: .offset(y: dy).combined(with: .opacity),
-                           removal: .opacity.animation(.easeOut(duration: 0.1)))
-    }
-    /// 처음 잰 폭은 움직이지 않고 바로 둔다(창이 뜰 때 노치가 자라나지 않게).
-    @State private var measured = (left: false, right: false)
-
     var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
@@ -55,38 +35,10 @@ struct TerminalAreaView: View {
 
                 // 노치 자리를 바탕색으로 한 번 더 덮는다 — 터미널 표면(AppKit)이 클립 밖에 그리거나 그 자리의 클릭을
                 // 받지 않게. 모양 안만 클릭을 받는다.
-                ZStack {
-                    NotchFillShape(side: .left, width: notch.left, below: ContentView.cardGap)
-                    NotchFillShape(side: .right, width: notch.right, below: ContentView.cardGap)
-                }
-                .foregroundStyle(Color(Chrome.canvas))
-                .frame(width: size.width, height: size.height + ContentView.cardGap)
-
-                // 왼쪽 노치: 탭 칩. 오른쪽 노치 몫을 남기고 그보다 길면 옆으로 민다. 워크스페이스가 바뀌면 칩 묶음이
-                // 통째로 바뀐다 — 떠나는 칩은 빨리 흐려지고, 새 칩은 위 화면과 같은 쪽에서 들어온다.
-                ZStack(alignment: .topLeading) {
-                    TabStripBar(layouts: .shared, peers: .shared, interaction: appState.layoutInteraction,
-                                maxWidth: max(120, size.width - notch.right - 160))
-                        .padding(.leading, Self.leadingInset)
-                        .padding(.trailing, Self.trailingInset)
-                        .frame(height: band)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-                            let next = appState.selectedLayout == nil ? 0 : width
-                            guard next != notch.left else { return }
-                            if measured.left || next == 0 {
-                                withAnimation(resize) { notch.left = next }
-                            } else {
-                                notch.left = next
-                            }
-                            if next > 0 { measured.left = true }
-                        }
-                        .id(layoutKey ?? "")
-                        .transition(chipsEnter)
-                }
-                .animation(resize ?? .easeOut(duration: 0.15), value: layoutKey)
-                .offset(y: size.height - BottomNotch.height)
-
+                NotchFillShape(side: .right, width: notch.right, below: ContentView.cardGap)
+                    .foregroundStyle(Color(Chrome.canvas))
+                    .contentShape(NotchFillShape(side: .right, width: notch.right, below: ContentView.cardGap))
+                    .frame(width: size.width, height: size.height + ContentView.cardGap)
                 // 오른쪽 노치: 화면 밖 에이전트 묶음. 없으면 노치도 없다.
                 // 생길 때는 노치가 오른쪽 끝에서 열리며 로고가 따라 나오고, 사라질 때는 로고가 먼저 흐려진 뒤 노치가 닫힌다.
                 ZStack(alignment: .trailing) {
@@ -131,10 +83,6 @@ struct TerminalAreaView: View {
                        value: preview.agent?.id)
         }
         .onChange(of: layoutKey) { _, _ in closePreview() }
-        .onChange(of: appState.selectedWorkspace?.id) { _, _ in
-            // 다음 전환의 방향을 정할 기준(이번 전환의 칩은 이미 그려졌다).
-            DispatchQueue.main.async { lastWorkspaceIndex = workspaceIndex }
-        }
         // 미리보던 세션이 패널로 갔거나 끝났으면 미리보기는 할 일이 끝났다.
         .onChange(of: shelfAgents.map(\.id)) { _, ids in
             if let agent = preview.agent, !ids.contains(agent.id) { closePreview() }

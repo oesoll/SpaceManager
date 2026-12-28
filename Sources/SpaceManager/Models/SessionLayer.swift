@@ -61,6 +61,10 @@ enum SessionLayer {
             args += ["--model", spec.modelID, "--effort", spec.effort.rawValue]
         case .codex:
             args += ["-m", spec.modelID, "-c", "model_reasoning_effort=\(spec.effort.rawValue)"]
+        case .agy:
+            // agy names a model and its effort in one id (gemini-4-hydrogen-high); the catalog keeps the slot.
+            args += ["--model", spec.modelID.replacingOccurrences(of: AgentModelCatalog.agyEffortSlot,
+                                                                  with: spec.effort.rawValue)]
         }
         return args
     }
@@ -160,10 +164,10 @@ enum LayoutTerminalLaunch {
 enum AgentModelCatalog {
     /// 실행 파일을 못 읽을 때 상자가 먼저 띄우는 목록.
     static let claudeFallbackOptions: [ClaudeModelOption] = [
-        ClaudeModelOption(id: "claude-opus-4-8", displayName: "Opus 4.8"),
-        ClaudeModelOption(id: "claude-sonnet-5", displayName: "Sonnet 5"),
-        ClaudeModelOption(id: "claude-fable-5", displayName: "Fable 5"),
-        ClaudeModelOption(id: "claude-haiku-4-5", displayName: "Haiku 4.5"),
+        ClaudeModelOption(id: "claude-opus-5-6", displayName: "Claude Opus 5.6"),
+        ClaudeModelOption(id: "claude-sonnet-5-6", displayName: "Claude Sonnet 5.6"),
+        ClaudeModelOption(id: "claude-fable-5-2", displayName: "Claude Fable 5.2"),
+        ClaudeModelOption(id: "claude-haiku-5-5", displayName: "Claude Haiku 5.5"),
     ]
 
     /// Claude 모델은 설치된 claude 실행 파일에서 뽑는다. 실행 파일을 훑느라 느릴 수 있어
@@ -180,7 +184,97 @@ enum AgentModelCatalog {
         AgentModelChoice(id: model.id, name: model.displayName, efforts: model.supportedEfforts, defaultEffort: .high)
     }
 
-    /// Codex 모델은 Codex가 받아 둔 목록(~/.codex/models_cache.json)에서 보이는 것만.
+    /// agy의 모델 id는 effort를 꼬리에 단다(gemini-4-hydrogen-high). 상자는 모델과 effort를 따로 고르므로 같은
+    /// 몸통끼리 묶고, id에는 effort 자리를 남겨 열 때 채운다. 꼬리가 effort가 아닌 모델은 그대로 둔다.
+    static let agyEffortSlot = "{effort}"
+    private static let agyLock = NSLock()
+    private static var agyCache: [AgentModelChoice]?
+
+    static func agy(executable: String = NSHomeDirectory() + "/.local/bin/agy") -> [AgentModelChoice] {
+        agyLock.lock()
+        defer { agyLock.unlock() }
+        if let agyCache { return agyCache }
+        guard FileManager.default.isExecutableFile(atPath: executable) else { return [] }
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["models"]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return [] }
+        let timer = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: timer)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        timer.cancel()
+        guard process.terminationStatus == 0 else { return [] }
+        let models = parseAgyModels(String(decoding: data, as: UTF8.self))
+        if !models.isEmpty { agyCache = models }
+        return models
+    }
+
+    static func agyFallback() -> [AgentModelChoice] {
+        parseAgyModels("""
+        gemini-4-neon-high\tGemini Neon (High)
+        gemini-4-neon-xhigh\tGemini Neon (XHigh)
+        gemini-4-neon-medium\tGemini Neon (Medium)
+        gemini-4-neon-low\tGemini Neon (Low)
+        gemini-4-carbon-medium\tGemini Carbon (Medium)
+        gemini-4-carbon-high\tGemini Carbon (High)
+        gemini-4-carbon-low\tGemini Carbon (Low)
+        gemini-helium-high\tGemini Helium (High)
+        gemini-helium-xhigh\tGemini Helium (XHigh)
+        gemini-helium-medium\tGemini Helium (Medium)
+        gemini-helium-low\tGemini Helium (Low)
+        gemini-4-hydrogen-high\tGemini Hydrogen (High)
+        gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)
+        gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)
+        gemini-4-hydrogen-low\tGemini Hydrogen (Low)
+        gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+        gemini-pro-orchestrator\tOrchestrator (Carbon)
+        """)
+    }
+
+    /// `agy models`: "id<TAB or 2+ spaces>Display Name (Effort)" per line, after an optional `\r`-delimited spinner.
+    static func parseAgyModels(_ text: String) -> [AgentModelChoice] {
+        var order: [String] = []
+        var names: [String: String] = [:]
+        var efforts: [String: [AgentEffort]] = [:]
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            // Strip spinner carriage-return updates on the first line ("⠋ Fetching...\rgemini-4-neon-high  ...")
+            let cleaned = rawLine.split(separator: "\r").last.map(String.init) ?? String(rawLine)
+            let trimmed = cleaned.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("Fetching") else { continue }
+            let id: String
+            let display: String
+            if let tab = trimmed.firstIndex(of: "\t") {
+                id = trimmed[..<tab].trimmingCharacters(in: .whitespaces)
+                display = trimmed[trimmed.index(after: tab)...].trimmingCharacters(in: .whitespaces)
+            } else if let gap = trimmed.range(of: "  ") {
+                id = trimmed[..<gap.lowerBound].trimmingCharacters(in: .whitespaces)
+                display = trimmed[gap.upperBound...].trimmingCharacters(in: .whitespaces)
+            } else {
+                continue
+            }
+            guard !id.isEmpty, !display.isEmpty, !id.contains(" ") else { continue }
+            var key = id, name = display, effort: AgentEffort?
+            if let dash = id.lastIndex(of: "-"), let level = AgentEffort(rawValue: String(id[id.index(after: dash)...])) {
+                key = String(id[..<dash]) + "-" + agyEffortSlot
+                effort = level
+                if let paren = display.range(of: " (", options: .backwards) { name = String(display[..<paren.lowerBound]) }
+            }
+            if names[key] == nil { order.append(key); names[key] = name }
+            if let effort { efforts[key, default: []].append(effort) }
+        }
+        return order.map { key in
+            let levels = AgentEffort.allCases.filter { efforts[key, default: []].contains($0) }
+            return AgentModelChoice(id: key, name: names[key] ?? key, efforts: levels,
+                                    defaultEffort: levels.contains(.high) ? .high : (levels.contains(.medium) ? .medium : levels.first))
+        }
+    }
+
+    /// Codex 모델은 Codex가 받아 둔 목록(~/.codex/models_cache.json)에서 보이는 것 중
+    /// 패밀리별 최신 세대(예: gpt-6.3-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna)만 priority 순으로 유지한다.
     static func codex(cache: URL = URL(fileURLWithPath: NSHomeDirectory() + "/.codex/models_cache.json")) -> [AgentModelChoice] {
         struct Cache: Decodable {
             struct Model: Decodable {
@@ -188,6 +282,7 @@ enum AgentModelCatalog {
                 let slug: String
                 let display_name: String
                 let visibility: String?
+                let priority: Int?
                 let default_reasoning_level: String?
                 let supported_reasoning_levels: [Level]?
             }
@@ -195,10 +290,48 @@ enum AgentModelCatalog {
         }
         guard let data = try? Data(contentsOf: cache),
               let decoded = try? JSONDecoder().decode(Cache.self, from: data) else { return [] }
-        return decoded.models.filter { ($0.visibility ?? "list") == "list" }.map { model in
-            AgentModelChoice(id: model.slug, name: model.display_name,
-                             efforts: (model.supported_reasoning_levels ?? []).compactMap { AgentEffort(rawValue: $0.effort) },
-                             defaultEffort: model.default_reasoning_level.flatMap(AgentEffort.init(rawValue:)))
+        let visible = decoded.models
+            .filter { ($0.visibility ?? "list") == "list" }
+            .sorted { ($0.priority ?? Int.max) < ($1.priority ?? Int.max) }
+
+        // Keep newest version per Codex family (e.g. "gpt-6.3-astra" -> family "astra", ver (6, 3)).
+        var newestByFamily: [String: (Int, Int)] = [:]
+        var parsed: [(model: Cache.Model, family: String?, version: (Int, Int))] = []
+        for model in visible {
+            let info = codexFamilyVersion(model.slug)
+            parsed.append((model, info?.family, info?.version ?? (0, 0)))
+            if let info {
+                if let cur = newestByFamily[info.family] {
+                    if info.version > cur { newestByFamily[info.family] = info.version }
+                } else {
+                    newestByFamily[info.family] = info.version
+                }
+            }
         }
+        var seen = Set<String>()
+        return parsed.compactMap { entry in
+            if let fam = entry.family, newestByFamily[fam].map({ $0 != entry.version }) == true {
+                return nil
+            }
+            guard seen.insert(entry.model.slug).inserted else { return nil }
+            return AgentModelChoice(
+                id: entry.model.slug,
+                name: entry.model.display_name,
+                efforts: (entry.model.supported_reasoning_levels ?? []).compactMap { AgentEffort(rawValue: $0.effort) },
+                defaultEffort: entry.model.default_reasoning_level.flatMap(AgentEffort.init(rawValue:))
+            )
+        }
+    }
+
+    /// "gpt-6.3-astra" -> ("astra", (6, 3)), "gpt-6-luna" -> ("luna", (6, 0)).
+    private static func codexFamilyVersion(_ slug: String) -> (family: String, version: (Int, Int))? {
+        let parts = slug.lowercased().split(separator: "-").map(String.init)
+        guard parts.count >= 3, parts[0] == "gpt" else { return nil }
+        let verParts = parts[1].split(separator: ".").compactMap { Int($0) }
+        guard !verParts.isEmpty else { return nil }
+        let major = verParts[0]
+        let minor = verParts.count > 1 ? verParts[1] : 0
+        let family = parts.dropFirst(2).joined(separator: "-")
+        return (family, (major, minor))
     }
 }

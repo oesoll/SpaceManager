@@ -49,7 +49,11 @@ struct ContentView: View {
     }
 
     var body: some View {
-        workspaceLayout
+        VStack(spacing: 0) {
+            WorkspaceWindowHeader()
+            workspaceLayout
+        }
+        .ignoresSafeArea(.container, edges: .top)
         .overlay {
             if appState.showQuickSwitcher {
                 QuickSwitcherOverlay()
@@ -59,8 +63,6 @@ struct ContentView: View {
         }
         .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.28, dampingFraction: 1.0),
                    value: appState.showQuickSwitcher)
-        // Extend both panels into the titlebar; only the narrow outer frame remains.
-        .ignoresSafeArea(.container, edges: .top)
         .background {
             WindowBindingView(
                 appState: appState,
@@ -98,6 +100,58 @@ struct ContentView: View {
         .onDisappear {
             if !appState.shouldCloseOnAppearance {
                 RecentActivityScanner.shared.stop(owner: appState.windowStateId)
+            }
+        }
+    }
+}
+
+struct WorkspaceWindowHeader: View {
+    @EnvironmentObject private var appState: AppState
+    private let height: CGFloat = 48
+    private let leadingInset: CGFloat = 22
+    private let trailingInset: CGFloat = 12
+    private let controlsWidth: CGFloat = 58
+    private let groupSpacing: CGFloat = 14
+    private let minimumDragWidth: CGFloat = 48
+
+    var body: some View {
+        GeometryReader { proxy in
+            let reservedWidth = leadingInset + controlsWidth + groupSpacing * 2 + minimumDragWidth + trailingInset
+            HStack(spacing: groupSpacing) {
+                IntegratedTrafficLights()
+                    .frame(width: controlsWidth)
+                TabStripBar(layouts: .shared, peers: .shared, interaction: appState.layoutInteraction,
+                            maxWidth: max(0, proxy.size.width - reservedWidth))
+                    .id(appState.selectedWorkspace?.id)
+                WindowDragSurface()
+                    .frame(minWidth: minimumDragWidth, maxWidth: .infinity)
+            }
+            .padding(.leading, leadingInset)
+            .padding(.trailing, trailingInset)
+            .frame(height: height)
+        }
+        .frame(height: height)
+        .background(Color(Chrome.canvas))
+        .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
+    }
+}
+
+private struct WindowDragSurface: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ view: DragView, context: Context) {}
+
+    final class DragView: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            guard let window else { return }
+            if event.clickCount == 2 {
+                switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+                case "Minimize": window.performMiniaturize(nil)
+                case "None": break
+                default: window.performZoom(nil)
+                }
+            } else {
+                window.performDrag(with: event)
             }
         }
     }

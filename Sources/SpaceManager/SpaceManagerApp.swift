@@ -77,7 +77,9 @@ struct SpaceManagerApp: App {
 /// 메뉴 커맨드 — FocusedObject로 "활성 창"의 AppState에 바인딩된다
 struct AppCommands: Commands {
     @FocusedObject private var appState: AppState?
+    @AppStorage("sidebar.showsWaiting") private var showsWaiting = true
     @Environment(\.openWindow) private var openWindow
+    @ObservedObject private var storage = WorkspaceStorage.shared
 
     private var isWorkspaceWindow: Bool { appState != nil }
 
@@ -87,6 +89,15 @@ struct AppCommands: Commands {
                 openWindow(id: "main", value: UUID())
             }
             .keyboardShortcut("n", modifiers: .command)
+
+            // 닫은 창은 워크스페이스 목록째 남아 있다(WorkspaceStorage.closeWindowState).
+            Button("닫은 창 다시 열기") {
+                if let closed = storage.lastClosedWindowState {
+                    openWindow(id: "main", value: closed.id)
+                }
+            }
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(storage.lastClosedWindowState == nil)
 
             Divider()
 
@@ -103,6 +114,10 @@ struct AppCommands: Commands {
             }
             .keyboardShortcut("t", modifiers: .command)
             .disabled(appState?.selectedLayout == nil)
+        }
+
+        CommandGroup(after: .toolbar) {
+            Toggle("사이드바에 내 차례 표시", isOn: $showsWaiting)
         }
 
         CommandMenu("Tabs") {
@@ -155,6 +170,13 @@ struct AppCommands: Commands {
                 appState?.toggleZoomPane()
             }
             .keyboardShortcut(.return, modifiers: [.command, .shift])
+            .disabled(appState?.hasMultiplePanes != true)
+
+            // 이름표 메뉴의 "패널 닫기"와 같다. 세션은 끝나지 않고 뒤에서 계속 돈다. ⌘W는 창 닫기라 ⌥를 더한다.
+            Button("패널 닫기") {
+                appState?.closeFocusedPane()
+            }
+            .keyboardShortcut("w", modifiers: [.command, .option])
             .disabled(appState?.hasMultiplePanes != true)
 
             Button("기다리는 패널로") {
