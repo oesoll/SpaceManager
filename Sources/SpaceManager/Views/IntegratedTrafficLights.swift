@@ -20,6 +20,8 @@ final class IntegratedTrafficLightNSView: NSView {
     private var originalFrames: [NSWindow.ButtonType: CGRect] = [:]
     private var fullScreenButtons: [NSButton] = []
     private var minimizeAfterFullScreen = false
+    private var frameObservers: [NSObjectProtocol] = []
+    private var watchedButtons: [ObjectIdentifier] = []
     private let buttonTypes: [NSWindow.ButtonType] = [
         .closeButton,
         .miniaturizeButton,
@@ -29,6 +31,7 @@ final class IntegratedTrafficLightNSView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         NotificationCenter.default.removeObserver(self)
+        if window == nil { stopWatchingButtonFrames() }
         if let window {
             for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
                 NotificationCenter.default.addObserver(self, selector: #selector(windowModeChanged), name: name, object: window)
@@ -64,6 +67,7 @@ final class IntegratedTrafficLightNSView: NSView {
                     fullScreenButtons.append(button)
                 }
             }
+            watchButtonFrames()
             needsLayout = true
             return
         }
@@ -84,22 +88,55 @@ final class IntegratedTrafficLightNSView: NSView {
             }
             button.isHidden = false
         }
+        watchButtonFrames()
         needsLayout = true
+    }
+
+    private var hostedButtons: [NSButton] {
+        guard let window else { return [] }
+        return fullScreenButtons.isEmpty ? buttonTypes.compactMap { window.standardWindowButton($0) } : fullScreenButtons
+    }
+
+    /// AppKit은 창 크기가 바뀔 때 등에 신호등을 타이틀바 기본 자리(9, 9)로 되돌린다 — 버튼이 이 뷰 안에 있어도.
+    /// 이 뷰는 크기가 그대로라 layout()이 다시 돌지 않으니, 버튼이 옮겨질 때마다 제자리로 놓는다. 알림을 보내는
+    /// 버튼 자신은 그 알림 안에서 옮기면 AppKit이 받지 않아서(12/29 시험), 다른 버튼은 바로 놓고 레이아웃을
+    /// 한 번 더 청한다 — 창 크기를 바꾸는 그 레이아웃 단계에서 그리기 전에 놓인다.
+    private func watchButtonFrames() {
+        let buttons = hostedButtons
+        let ids = buttons.map(ObjectIdentifier.init)
+        guard ids != watchedButtons else { return }
+        stopWatchingButtonFrames()
+        watchedButtons = ids
+        frameObservers = buttons.map { button in
+            button.postsFrameChangedNotifications = true
+            return NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: button,
+                                                          queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.placeButtons()
+                    self?.needsLayout = true
+                }
+            }
+        }
+    }
+
+    private func stopWatchingButtonFrames() {
+        frameObservers.forEach(NotificationCenter.default.removeObserver)
+        frameObservers.removeAll()
+        watchedButtons.removeAll()
     }
 
     override func layout() {
         super.layout()
-        guard let window else { return }
-        let buttons = fullScreenButtons.isEmpty ? buttonTypes.compactMap { window.standardWindowButton($0) } : fullScreenButtons
+        placeButtons()
+    }
+
+    /// 세로 가운데, 6pt 간격. 이미 제자리면 건드리지 않는다(프레임 알림이 되풀이되지 않게).
+    private func placeButtons() {
         var x: CGFloat = 0
-        for button in buttons {
+        for button in hostedButtons {
             let size = button.frame.size
-            button.frame = CGRect(
-                x: x,
-                y: (bounds.height - size.height) / 2,
-                width: size.width,
-                height: size.height
-            )
+            let frame = CGRect(x: x, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
+            if button.frame != frame { button.frame = frame }
             x += size.width + 6
         }
     }
@@ -112,6 +149,7 @@ final class IntegratedTrafficLightNSView: NSView {
     }
 
     func restoreButtons() {
+        stopWatchingButtonFrames()
         guard let originalSuperview, let window else { return }
         for type in buttonTypes {
             guard let button = window.standardWindowButton(type),
@@ -122,4 +160,7 @@ final class IntegratedTrafficLightNSView: NSView {
         }
     }
 
+    deinit {
+        frameObservers.forEach(NotificationCenter.default.removeObserver)
+    }
 }
