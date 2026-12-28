@@ -114,8 +114,8 @@ final class PaneCaptureTests: XCTestCase {
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         try png.write(to: out.appendingPathComponent("layout-\(appearance).png"))
         if measureTabs { try measureTabSwitches(appState: appState, window: window, out: out) }
-        if ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"] == "swap" {
-            try dragToSwap(appState: appState, layout: layout, window: window, out: out)
+        if let scene = ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"], ["swap", "body-swap"].contains(scene) {
+            try dragToSwap(appState: appState, layout: layout, window: window, out: out, fromBody: scene == "body-swap")
         }
         if ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"] == "dock" {
             try dragToDock(appState: appState, layout: layout, window: window, out: out)
@@ -204,13 +204,13 @@ final class PaneCaptureTests: XCTestCase {
     /// 오른쪽 위 패널(p-b)의 윗가장자리를 잡아 오른쪽 아래(p-c) 위에 놓는다 — 사람의 마우스와 같은 이벤트로.
     /// 끄는 도중을 찍고, 놓은 뒤에는 바꾼 모양(p-b ↔ p-c)이 먼저 그려졌는지 본다.
     @MainActor
-    private func dragToSwap(appState: AppState, layout: WorkspaceLayout, window: NSWindow, out: URL) throws {
+    private func dragToSwap(appState: AppState, layout: WorkspaceLayout, window: NSWindow, out: URL, fromBody: Bool) throws {
         let content = try XCTUnwrap(window.contentView)
         // 영역: 바깥 여백 8 + 사이드바 184 + 간격 8. p-a가 0.55, 오른쪽 열이 0.45(위아래 반씩).
-        let area = CGRect(x: 200, y: 8, width: content.bounds.width - 208, height: content.bounds.height - 16)
+        let area = CGRect(x: 200, y: 44, width: content.bounds.width - 208, height: content.bounds.height - 52)
         let leftWidth = ((area.width - 8) * 0.55).rounded()
         let right = CGRect(x: area.minX + leftWidth + 8, y: area.minY, width: area.width - leftWidth - 8, height: area.height)
-        let grab = CGPoint(x: right.midX - 60, y: right.minY + 3)
+        let grab = CGPoint(x: right.midX - 60, y: right.minY + (fromBody ? right.height * 0.25 : 3))
         let drop = CGPoint(x: right.midX, y: right.minY + right.height * 0.75)
         func event(_ type: NSEvent.EventType, _ point: CGPoint) {
             let location = NSPoint(x: point.x, y: content.bounds.height - point.y)
@@ -228,7 +228,43 @@ final class PaneCaptureTests: XCTestCase {
         try "#!/bin/sh\necho '{}'\n".write(to: stub, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
         defer { try? FileManager.default.removeItem(at: stub) }
+        let initialFrame = window.frame
+        if fromBody {
+            for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                let button = try XCTUnwrap(window.standardWindowButton(type))
+                XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
+                XCTAssertTrue(button.isEnabled)
+                XCTAssertTrue(button.superview is IntegratedTrafficLightNSView)
+            }
+            XCTAssertFalse(window.isMovableByWindowBackground)
+            event(.leftMouseDown, CGPoint(x: 181, y: 18))
+            event(.leftMouseUp, CGPoint(x: 181, y: 18))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            XCTAssertEqual(appState.displayedTab(of: layout)?.id, "t-eng")
+            event(.leftMouseDown, CGPoint(x: 113, y: 18))
+            event(.leftMouseUp, CGPoint(x: 113, y: 18))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            XCTAssertEqual(appState.displayedTab(of: layout)?.id, "t-main")
+            let initialResponder = try XCTUnwrap(window.firstResponder)
+            event(.mouseMoved, grab)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            XCTAssertTrue(initialResponder === window.firstResponder)
+            event(.leftMouseDown, grab)
+            event(.leftMouseUp, grab)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            XCTAssertEqual(appState.layoutInteraction.focusOverrides.values.first, "p-b")
+            let selectedResponder = try XCTUnwrap(window.firstResponder)
+            XCTAssertFalse(initialResponder === selectedResponder)
+            event(.mouseMoved, drop)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            XCTAssertTrue(selectedResponder === window.firstResponder)
+            event(.leftMouseDown, grab)
+            event(.leftMouseDragged, drop)
+            event(.leftMouseUp, drop)
+            XCTAssertNil(appState.layoutInteraction.rootOverride)
+        }
         event(.leftMouseDown, grab)
+        if fromBody { RunLoop.main.run(until: Date().addingTimeInterval(0.6)) }
         for step in 1...24 {
             let t = CGFloat(step) / 24
             event(.leftMouseDragged, CGPoint(x: grab.x + (drop.x - grab.x) * t, y: grab.y + (drop.y - grab.y) * t))
@@ -243,6 +279,7 @@ final class PaneCaptureTests: XCTestCase {
         let held = try XCTUnwrap(appState.layoutInteraction.rootOverride, "dropping on another pane did not swap")
         let tab = try XCTUnwrap(layout.tabs.first { $0.id == "t-main" })
         XCTAssertEqual(held.root.paneIDs, tab.root.swappingPanes("p-b", "p-c").paneIDs)
+        XCTAssertEqual(window.frame, initialFrame)
         RunLoop.main.run(until: Date().addingTimeInterval(0.8))
         if let end = try? capture(window) {
             try NSBitmapImageRep(cgImage: end).representation(using: .png, properties: [:])?
@@ -256,7 +293,7 @@ final class PaneCaptureTests: XCTestCase {
     @MainActor
     private func dragToDock(appState: AppState, layout: WorkspaceLayout, window: NSWindow, out: URL) throws {
         let content = try XCTUnwrap(window.contentView)
-        let area = CGRect(x: 200, y: 8, width: content.bounds.width - 208, height: content.bounds.height - 16)
+        let area = CGRect(x: 200, y: 44, width: content.bounds.width - 208, height: content.bounds.height - 52)
         let leftWidth = ((area.width - 8) * 0.55).rounded()
         let left = CGRect(x: area.minX, y: area.minY, width: leftWidth, height: area.height)
         let right = CGRect(x: area.minX + leftWidth + 8, y: area.minY, width: area.width - leftWidth - 8, height: area.height)
@@ -307,8 +344,7 @@ final class PaneCaptureTests: XCTestCase {
         let window = CaptureWindow(contentRect: NSRect(x: 40, y: 40, width: size.width, height: size.height),
                               styleMask: [.titled, .fullSizeContentView, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
+        WindowSurfacePolicy.configure(window)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         window.contentView = NSHostingView(rootView: root)
@@ -342,16 +378,19 @@ private struct CaptureLayout: View {
     @State private var compact = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            SidebarView(isCompact: $compact)
-                .frame(width: Sidebar.workspaceWidth)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(rim)
-            TerminalAreaView()
+        VStack(spacing: 0) {
+            WorkspaceWindowHeader()
+            HStack(spacing: 8) {
+                SidebarView(isCompact: $compact)
+                    .frame(width: Sidebar.workspaceWidth)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(rim)
+                TerminalAreaView()
+            }
+            .padding(8)
         }
-        .padding(8)
-        .background(Color(Chrome.canvas))
         .ignoresSafeArea(.container, edges: .top)
+        .background(Color(Chrome.canvas))
         .environmentObject(appState)
         .environmentObject(terminalLayout)
         .preferredColorScheme(appState.preferredAppearance == "light" ? .light : .dark)

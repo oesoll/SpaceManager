@@ -5,6 +5,7 @@ import SwiftUI
 struct SidebarView: View {
     @EnvironmentObject var appState: AppState
     @Binding var isCompact: Bool
+    @AppStorage("sidebar.showsWaiting") private var showsWaiting = true
     @State private var isHoveringNew = false
     @State private var isHoveringTheme = false
     @State private var isHoveringToggle = false
@@ -69,8 +70,10 @@ struct SidebarView: View {
             }
             .frame(maxHeight: .infinity)
 
-            WaitingSection(entries: WaitingEntry.collect(notices: attention.ordered, peers: peers),
-                           isCompact: isCompact)
+            if showsWaiting {
+                WaitingSection(entries: WaitingEntry.collect(notices: attention.ordered, peers: peers),
+                               isCompact: isCompact, hide: { showsWaiting = false })
+            }
         }
         .frame(maxHeight: .infinity)
         .background(Color(Chrome.sidebar))
@@ -108,6 +111,9 @@ struct SidebarView: View {
         }
         .buttonStyle(PressScaleStyle())
         .onHover { isHoveringToggle = $0 }
+        .contextMenu {
+            Toggle("내 차례 표시", isOn: $showsWaiting)
+        }
         .help(isCompact ? "사이드패널 펼치기" : "사이드패널 접기")
         .accessibilityLabel(isCompact ? "Expand Sidebar" : "Collapse Sidebar")
     }

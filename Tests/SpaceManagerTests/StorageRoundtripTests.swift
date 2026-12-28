@@ -108,4 +108,55 @@ final class StorageRoundtripTests: XCTestCase {
         XCTAssertTrue(WorkspaceStorage.isDiscardableEmptyWorkspaceState(empty))
         XCTAssertFalse(WorkspaceStorage.isDiscardableEmptyWorkspaceState(legacy))
     }
+
+    private func window(_ names: [String], closedAt: Date? = nil) -> WindowState {
+        var state = WindowState(id: UUID(), selectedWorkspaceId: nil,
+                                workspaces: names.map { Workspace(rootPath: "/tmp/" + $0) })
+        state.closedAt = closedAt
+        return state
+    }
+
+    func testClosingAWindowKeepsItsWorkspaces() throws {
+        let open = window(["a"]), other = window(["b"])
+        let now = Date(timeIntervalSince1970: 1_000)
+        let states = WorkspaceStorage.closing(id: open.id, states: [open, other], now: now)
+        XCTAssertEqual(states.map(\.id), [open.id, other.id])
+        XCTAssertEqual(states[0].closedAt, now)
+        XCTAssertEqual(states[0].workspaces?.map(\.rootPath), ["/tmp/a"])
+        XCTAssertNil(states[1].closedAt)
+    }
+
+    func testClosingAnEmptyWindowRemovesIt() {
+        let empty = window([]), other = window(["b"])
+        let states = WorkspaceStorage.closing(id: empty.id, states: [empty, other], now: Date())
+        XCTAssertEqual(states.map(\.id), [other.id])
+    }
+
+    func testOnlyTheNewestClosedWindowsAreKept() {
+        let old = window(["old"], closedAt: Date(timeIntervalSince1970: 1))
+        let mid = window(["mid"], closedAt: Date(timeIntervalSince1970: 2))
+        let live = window(["live"]), closing = window(["new"])
+        let states = WorkspaceStorage.closing(id: closing.id, states: [old, mid, live, closing],
+                                              now: Date(timeIntervalSince1970: 3), limit: 2)
+        XCTAssertEqual(states.map(\.id), [mid.id, live.id, closing.id])
+    }
+
+    func testLastClosedIsTheNewestUnclaimedOne() {
+        let first = window(["a"], closedAt: Date(timeIntervalSince1970: 1))
+        let second = window(["b"], closedAt: Date(timeIntervalSince1970: 2))
+        let live = window(["c"])
+        XCTAssertEqual(WorkspaceStorage.lastClosed(states: [first, second, live], claimedIDs: [])?.id, second.id)
+        XCTAssertEqual(WorkspaceStorage.lastClosed(states: [first, second, live], claimedIDs: [second.id])?.id, first.id)
+        XCTAssertNil(WorkspaceStorage.lastClosed(states: [live], claimedIDs: []))
+    }
+
+    func testClosedAtSurvivesTheFileAndOldFilesStillRead() throws {
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let closed = window(["a"], closedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let back = try decoder.decode([WindowState].self, from: encoder.encode([closed]))
+        XCTAssertEqual(back.first?.closedAt, closed.closedAt)
+        let legacy = try decoder.decode(WindowState.self, from: Data(#"{"id":"\#(UUID().uuidString)"}"#.utf8))
+        XCTAssertNil(legacy.closedAt)
+    }
 }

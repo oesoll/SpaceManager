@@ -52,8 +52,6 @@ private struct PaneCard: View {
     var legendAction: LegendAction?
     /// 이름표 메뉴의 "Fine으로 옮기기". 세션을 보이는 패널에만.
     var onMoveToFine: (() -> Void)?
-    /// 포인터가 머물렀을 때 부른다. nil이면 호버로 포커스를 옮기지 않는다(고르는 상자가 떠 있을 때 등).
-    var onHoverFocus: (() -> Void)?
     /// 아래 노치에 파낸 자리(카드 좌표).
     var cuts: CardCuts = .none
     /// 끌어서 자리 바꾸기. nil이면 끌 수 없다(패널이 하나뿐인 탭).
@@ -62,7 +60,6 @@ private struct PaneCard: View {
     var isLifted = false
     /// 끌던 카드를 여기 놓으면 자리를 바꾼다.
     var isDropTarget = false
-    @State private var hoverIntent = PaneHoverIntent()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static let grabHeight: CGFloat = 8
@@ -100,17 +97,12 @@ private struct PaneCard: View {
                         .frame(width: 44, height: 24)
                 }
             }
-            .background(PaneFocusMonitor(cuts: cuts, onPress: onFocus))
+            .background(PaneFocusMonitor(cuts: cuts, onPress: onFocus, drag: drag))
             .scaleEffect(isLifted && !reduceMotion ? 0.985 : 1)
             .shadow(color: .black.opacity(isLifted ? 0.35 : 0), radius: isLifted ? 22 : 0, y: isLifted ? 10 : 0)
             .opacity(isLifted ? 0.96 : 1)
             .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 1.0), value: isLifted)
             .animation(.easeOut(duration: 0.12), value: isDropTarget)
-            // 포인터가 잠깐 머물면 그 패널로 포커스가 옮겨 간다(SEOL 10/31). 지나가기만 하면 옮기지 않는다 —
-            // 여러 패널을 가로질러 갈 때마다 키 입력 대상이 바뀌면 오히려 헷갈린다.
-            .onHover { hoverIntent.update(inside: $0, focus: onHoverFocus) }
-            .onChange(of: onHoverFocus != nil) { _, enabled in if !enabled { hoverIntent.cancel() } }
-            .onDisappear { hoverIntent.cancel() }
     }
 
     /// 이름표·손잡이의 우클릭 메뉴.
@@ -140,7 +132,7 @@ private struct PaneCard: View {
 /// 끌어서 자리 바꾸기. 좌표는 창 내용(위가 0)이다 — 받는 쪽이 자기 영역 좌표로 옮긴다.
 struct PaneDragHandlers {
     let changed: (_ translation: CGSize, _ windowLocation: CGPoint) -> Void
-    let ended: () -> Void
+    let ended: (_ commit: Bool) -> Void
 }
 
 /// 잡는 자리(카드 윗가장자리, 이름표). 터미널 표면 위에 겹친 SwiftUI 제스처는 끌기를 받지 못해서(11/15 시험)
@@ -223,7 +215,7 @@ final class PaneGrabView: NSView {
         defer { start = nil; dragging = false }
         if dragging {
             NSCursor.pop()
-            handlers?.ended()
+            handlers?.ended(true)
         } else {
             onClick?()
         }
@@ -362,23 +354,31 @@ private struct PaneLegend: View {
 private struct PaneFocusMonitor: NSViewRepresentable {
     let cuts: CardCuts
     let onPress: () -> Void
+    let drag: PaneDragHandlers?
 
     func makeNSView(context: Context) -> MonitorView {
         let view = MonitorView()
-        view.cuts = cuts
-        view.onPress = onPress
+        updateNSView(view, context: context)
         return view
     }
 
     func updateNSView(_ view: MonitorView, context: Context) {
         view.cuts = cuts
         view.onPress = onPress
+        view.drag = drag
     }
 
     final class MonitorView: NSView {
         var cuts: CardCuts = .none
         var onPress: (() -> Void)?
+        var drag: PaneDragHandlers? {
+            didSet { if drag == nil { finish(commit: false) } }
+        }
         private var monitor: Any?
+        private var down: NSEvent?
+        private weak var recipient: NSView?
+        private var holdTimer: Timer?
+        private var held: PaneDragHandlers?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -392,14 +392,80 @@ private struct PaneFocusMonitor: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let monitor { NSEvent.removeMonitor(monitor) }
+            finish(commit: false)
             monitor = nil
             guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
                 guard let self, let window = self.window, event.window === window else { return event }
-                let point = self.convert(event.locationInWindow, from: nil)
-                if self.bounds.contains(point), !self.isInsideNotch(point) { self.onPress?() }
-                return event
+                return self.handle(event, in: window)
             }
+        }
+
+        private func handle(_ event: NSEvent, in window: NSWindow) -> NSEvent? {
+            switch event.type {
+            case .leftMouseDown, .rightMouseDown:
+                finish(commit: false)
+                let point = convert(event.locationInWindow, from: nil)
+                guard bounds.contains(point), !isInsideNotch(point) else { return event }
+                onPress?()
+                guard drag != nil, event.type == .leftMouseDown, event.clickCount == 1,
+                      event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty,
+                      let content = window.contentView,
+                      let hit = content.hitTest(content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow)
+                else { return event }
+                var ancestor: NSView? = hit
+                while let view = ancestor, !(view is TerminalHostView) { ancestor = view.superview }
+                guard ancestor != nil else { return event }
+                down = event
+                recipient = hit
+                let timer = Timer(timeInterval: 0.4, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.beginHold() }
+                }
+                holdTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            case .leftMouseDragged, .leftMouseUp:
+                guard let down else { return event }
+                let start = down.locationInWindow
+                let end = event.locationInWindow
+                let translation = CGSize(width: end.x - start.x, height: start.y - end.y)
+                if let held {
+                    held.changed(translation, contentPoint(end))
+                    if event.type == .leftMouseUp { finish(commit: true) }
+                    return nil
+                }
+                if event.type == .leftMouseUp || hypot(translation.width, translation.height) >= PaneGrabView.threshold {
+                    finish(commit: false)
+                }
+            default: break
+            }
+            return event
+        }
+
+        private func contentPoint(_ location: CGPoint) -> CGPoint {
+            guard let content = window?.contentView else { return .zero }
+            let p = content.convert(location, from: nil)
+            return CGPoint(x: p.x, y: content.isFlipped ? p.y : content.bounds.height - p.y)
+        }
+
+        private func beginHold() {
+            guard let down, let recipient, let drag, recipient.window === window,
+                  let release = NSEvent.mouseEvent(with: .leftMouseUp, location: down.locationInWindow,
+                    modifierFlags: down.modifierFlags, timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: down.windowNumber, context: nil, eventNumber: down.eventNumber,
+                    clickCount: 1, pressure: 0) else { return }
+            recipient.mouseUp(with: release)
+            held = drag
+            drag.changed(.zero, contentPoint(down.locationInWindow))
+        }
+
+        private func finish(commit: Bool) {
+            holdTimer?.invalidate()
+            holdTimer = nil
+            down = nil
+            recipient = nil
+            let previous = held
+            held = nil
+            previous?.ended(commit)
         }
 
         deinit {
@@ -547,7 +613,7 @@ struct LayoutTabView: View {
         .onAppear { if isShown { focusKeyboard() } }
         .onChange(of: isShown) { _, shown in if shown { focusKeyboard() } }
         // 테두리와 키가 같은 패널을 가리키게. 세션 층은 누가 그렇게 하라고 할 때만 포커스를 옮긴다 — `sm focus`,
-        // 포커스된 패널 닫기, SEOL의 클릭·호버. 배치만 바꾸는 명령(split·move·arrange)은 옮기지 않으니(11/01),
+        // 포커스된 패널 닫기, 패널 클릭. 배치만 바꾸는 명령(split·move·arrange)은 옮기지 않으니(11/01),
         // 에이전트가 패널을 붙여도 SEOL이 치던 패널의 키는 그대로다.
         .onChange(of: focused) { _, _ in if isShown { focusKeyboard() } }
     }
@@ -582,11 +648,6 @@ struct LayoutTabView: View {
                      // Fine 탭은 Claude·Codex만 보인다 — 에이전트(peer 행)가 있는 패널에만.
                      onMoveToFine: agent(for: id) != nil && !isInTmux(id)
                         ? { appState.moveLayoutPaneToFine(id, in: layout) } : nil,
-                     onHoverFocus: isShown && multiple && pending == nil && drag == nil && swap == nil ? {
-                         guard mayFocus(), focused != id else { return }
-                         appState.focusLayoutPane(id, in: layout)
-                         session.focusTerminal { mayFocus(id) }
-                     } : nil,
                      cuts: cuts,
                      drag: isShown && multiple && zoomed == false && pending == nil ? swapHandlers(for: id, frames: frames, origin: origin) : nil,
                      isLifted: swap?.pane == id,
@@ -609,10 +670,10 @@ struct LayoutTabView: View {
             }
             let hit = frames.first { $0.key != id && $0.value.contains(location) }
             swap = (id, translation, hit?.key, hit.flatMap { PaneSide.at(location, in: $0.value) })
-        }, ended: {
+        }, ended: { commit in
             guard let current = swap else { return }
             let spring = reduceMotion ? Animation.easeOut(duration: 0.15) : Self.layoutSpring
-            if let target = current.target {
+            if commit, let target = current.target {
                 if let side = current.side {
                     appState.dockLayoutPane(current.pane, beside: target, side: side, tab: tab, in: layout)
                 } else {

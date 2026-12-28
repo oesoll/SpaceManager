@@ -17,6 +17,13 @@ enum WaitingEntry: Identifiable {
         }
     }
 
+    var occurredAt: Date {
+        switch self {
+        case .question(let item), .notice(let item): return item.updatedAt
+        case .agent(let agent): return agent.since
+        }
+    }
+
     @MainActor
     static func collect(notices: [AttentionItem], peers: PeerDirectory) -> [WaitingEntry] {
         let waiting = notices.filter { $0.state.needsAttention && !$0.isPing }
@@ -30,9 +37,35 @@ enum WaitingEntry: Identifiable {
     }
 }
 
+/// Stores only identifiers and episode timestamps, without copying messages or session data.
+struct WaitingDismissals: RawRepresentable {
+    var dates: [String: Date]
+
+    init(rawValue: Data) {
+        dates = (try? JSONDecoder().decode([String: Date].self, from: rawValue)) ?? [:]
+    }
+
+    var rawValue: Data { (try? JSONEncoder().encode(dates)) ?? Data() }
+
+    func contains(_ entry: WaitingEntry) -> Bool { dates[entry.id] == entry.occurredAt }
+
+    mutating func dismiss(_ entry: WaitingEntry, current: [WaitingEntry]) {
+        dates[entry.id] = entry.occurredAt
+        // Retain offline peers across refreshes without growing an unlimited history.
+        guard dates.count > 256 else { return }
+        let present = Set(current.map(\.id))
+        let obsolete = dates.filter { !present.contains($0.key) }.sorted { $0.value < $1.value }
+        for record in obsolete.prefix(dates.count - 256) { dates.removeValue(forKey: record.key) }
+    }
+}
+
 struct WaitingSection: View {
     let entries: [WaitingEntry]
     var isCompact = false
+    /// 로컬: 섹션 전체 숨기기(보기 메뉴·사이드바 버튼 메뉴의 "내 차례 표시"로 되살린다). nil이면 버튼이 없다.
+    var hide: (() -> Void)? = nil
+    @AppStorage("sidebar.waitingCollapsed") private var collapsed = false
+    @AppStorage("sidebar.dismissedWaiting") private var dismissedData = Data()
     private enum Page: Equatable { case list, answer(String, fromList: Bool) }
     @State private var page: Page = .list
     @State private var presented = false
@@ -41,13 +74,19 @@ struct WaitingSection: View {
     @State private var isHoveringHeader = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// 로컬: 치운 항목은 같은 일(id와 시각)이 다시 올 때까지 빠진다.
+    private var visible: [WaitingEntry] {
+        let dismissals = WaitingDismissals(rawValue: dismissedData)
+        return entries.filter { !dismissals.contains($0) }
+    }
+
     private var trayAnimation: Animation {
         reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.3, dampingFraction: 1.0)
     }
 
     var body: some View {
         Group {
-            if !entries.isEmpty {
+            if !visible.isEmpty {
                 if isCompact {
                     compactDock
                 } else {
@@ -55,7 +94,8 @@ struct WaitingSection: View {
                 }
             }
         }
-        .animation(trayAnimation, value: entries.map(\.id))
+        .animation(trayAnimation, value: visible.map(\.id))
+        .animation(trayAnimation, value: collapsed)
         .animation(trayAnimation, value: isCompact)
         // Read the destination in the presenter: the first click may select a question and
         // open the sheet in one transaction, before the sheet has observed any state.
@@ -72,7 +112,7 @@ struct WaitingSection: View {
                 Circle()
                     .fill(Color(Chrome.accent))
                     .frame(width: 5, height: 5)
-                Text("\(entries.count)")
+                Text("\(visible.count)")
                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(Color(Chrome.accent))
             }
@@ -91,69 +131,96 @@ struct WaitingSection: View {
         .onHover { isHoveringHeader = $0 }
         .padding(.bottom, Sidebar.listInset)
         .help("내 차례 전체 보기")
-        .accessibilityLabel("내 차례 \(entries.count)개 전체 보기")
+        .accessibilityLabel("내 차례 \(visible.count)개 전체 보기")
         .accessibilityIdentifier("waiting.expand")
     }
 
     private var expandedDock: some View {
         VStack(spacing: 0) {
-            Button {
-                page = .list
-                failure = nil
-                presented = true
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color(Chrome.accent))
-                        .frame(width: 6, height: 6)
-                    Text("내 차례")
-                        .font(.system(size: 11, weight: .semibold))
-                        .tracking(0.2)
-                        .foregroundStyle(Color(isHoveringHeader ? Chrome.textPrimary : Chrome.textSecondary))
-                    Spacer(minLength: 4)
-                    Text("\(entries.count)")
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(Color(Chrome.accent))
-                        .padding(.horizontal, 6)
-                        .frame(height: 16)
-                        .background(Capsule().fill(Color(Chrome.accent).opacity(0.14)))
-                    Image(systemName: "chevron.up")
+            HStack(spacing: 0) {
+                Button { collapsed.toggle() } label: {
+                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(Color(Chrome.textTertiary))
+                        .frame(width: 22, height: 30)
+                        .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity)
-                .frame(height: 30)
-                .background(
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 10,
-                        bottomLeadingRadius: 0,
-                        bottomTrailingRadius: 0,
-                        topTrailingRadius: 10,
-                        style: .continuous
+                .buttonStyle(.plain)
+                .help(collapsed ? "내 차례 펼치기" : "내 차례 접기")
+                .accessibilityLabel(collapsed ? "내 차례 펼치기" : "내 차례 접기")
+                .accessibilityIdentifier("waiting.collapse")
+
+                Button {
+                    page = .list
+                    failure = nil
+                    presented = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color(Chrome.accent))
+                            .frame(width: 6, height: 6)
+                        Text("내 차례")
+                            .font(.system(size: 11, weight: .semibold))
+                            .tracking(0.2)
+                            .foregroundStyle(Color(isHoveringHeader ? Chrome.textPrimary : Chrome.textSecondary))
+                        Spacer(minLength: 4)
+                        Text("\(visible.count)")
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color(Chrome.accent))
+                            .padding(.horizontal, 6)
+                            .frame(height: 16)
+                            .background(Capsule().fill(Color(Chrome.accent).opacity(0.14)))
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Color(Chrome.textTertiary))
+                    }
+                    .padding(.leading, 2)
+                    .padding(.trailing, hide == nil ? 10 : 4)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(isHoveringHeader ? Chrome.hover : .clear))
+                            .padding(.vertical, 3)
                     )
-                    .fill(Color(isHoveringHeader ? Chrome.hover : .clear))
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressScaleStyle())
-            .onHover { isHoveringHeader = $0 }
-            .help("내 차례 전체 보기")
-            .accessibilityLabel("내 차례 \(entries.count)개 전체 보기")
-            .accessibilityIdentifier("waiting.expand")
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScaleStyle())
+                .onHover { isHoveringHeader = $0 }
+                .help("내 차례 전체 보기")
+                .accessibilityLabel("내 차례 \(visible.count)개 전체 보기")
+                .accessibilityIdentifier("waiting.expand")
 
-            Rectangle()
-                .fill(Color(Chrome.hairline))
-                .frame(height: 1)
-                .padding(.horizontal, 8)
-
-            VStack(spacing: 0) {
-                ForEach(entries.prefix(3)) { entry in
-                    WaitingRow(entry: entry, summary: true) { activate(entry, fromList: false) }
+                if let hide {
+                    Button(action: hide) {
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color(Chrome.textTertiary))
+                            .frame(width: 24, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("내 차례 숨기기 (보기 메뉴에서 다시 표시)")
+                    .accessibilityLabel("내 차례 숨기기")
+                    .accessibilityIdentifier("waiting.hide")
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 4)
+
+            if !collapsed {
+                Rectangle()
+                    .fill(Color(Chrome.hairline))
+                    .frame(height: 1)
+                    .padding(.horizontal, 8)
+
+                VStack(spacing: 0) {
+                    ForEach(visible.prefix(3)) { entry in
+                        WaitingRow(entry: entry, summary: true, activate: { activate(entry, fromList: false) },
+                                   dismiss: { dismiss(entry) })
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 4)
+            }
         }
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -205,7 +272,7 @@ struct WaitingSection: View {
         HStack(spacing: 8) {
             switch destination {
             case .list:
-                Text("내 차례 · \(entries.count)")
+                Text("내 차례 · \(visible.count)")
                     .font(.system(size: 15, weight: .semibold))
                     .tracking(-0.25)
                     .foregroundStyle(Color(Chrome.textPrimary))
@@ -231,7 +298,7 @@ struct WaitingSection: View {
 
     private var listBody: some View {
         Group {
-            if entries.isEmpty {
+            if visible.isEmpty {
                 VStack {
                     Spacer()
                     Text("기다리는 항목이 없습니다.")
@@ -243,8 +310,9 @@ struct WaitingSection: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 6) {
-                        ForEach(entries) { entry in
-                            WaitingRow(entry: entry, summary: false) { activate(entry, fromList: true) }
+                        ForEach(visible) { entry in
+                            WaitingRow(entry: entry, summary: false, activate: { activate(entry, fromList: true) },
+                                       dismiss: { dismiss(entry) })
                         }
                     }
                     .padding(14)
@@ -257,7 +325,7 @@ struct WaitingSection: View {
 
     private func answerBody(id: String) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let entry = entries.first(where: { $0.id == id }), case .question(let item) = entry {
+            if let entry = visible.first(where: { $0.id == id }), case .question(let item) = entry {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Text(item.title)
@@ -329,6 +397,15 @@ struct WaitingSection: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.reconnectAmber.opacity(0.45), lineWidth: 1)
         )
+    }
+
+    private func dismiss(_ entry: WaitingEntry) {
+        guard !busy else { return }
+        var dismissals = WaitingDismissals(rawValue: dismissedData)
+        dismissals.dismiss(entry, current: entries)
+        dismissedData = dismissals.rawValue
+        if case .answer(entry.id, _) = page { page = .list }
+        failure = nil
     }
 
     private func activate(_ entry: WaitingEntry, fromList: Bool) {
@@ -432,6 +509,8 @@ private struct WaitingRow: View {
     let entry: WaitingEntry
     let summary: Bool
     let activate: () -> Void
+    /// 로컬: 이 항목 치우기(×). nil이면 버튼이 없다.
+    var dismiss: (() -> Void)? = nil
     @State private var hovering = false
     @ObservedObject private var peers = PeerDirectory.shared
 
@@ -469,6 +548,25 @@ private struct WaitingRow: View {
     private var isQuestion: Bool { if case .question = entry { return true }; return false }
 
     var body: some View {
+        HStack(spacing: summary ? 0 : 2) {
+            activateButton
+            if let dismiss {
+                Button(action: dismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: summary ? 9 : 10, weight: .medium))
+                        .foregroundStyle(Color(Chrome.textTertiary))
+                        .frame(width: summary ? 18 : 20, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("이 항목 치우기")
+                .accessibilityLabel("\(name) 항목 치우기")
+                .accessibilityIdentifier("waiting.dismiss.\(entry.id)")
+            }
+        }
+    }
+
+    private var activateButton: some View {
         Button(action: activate) {
             if summary {
                 summaryContent

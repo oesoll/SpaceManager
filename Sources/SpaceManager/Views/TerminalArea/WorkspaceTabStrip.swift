@@ -103,31 +103,49 @@ private struct TabChip: View {
     @State private var isHovering = false
 
     var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 5) {
-                if let attention = item.attention, attention >= .working {
-                    AgentStateMark(attention: attention)
+        HStack(spacing: 0) {
+            Button(action: onSelect) {
+                HStack(spacing: 5) {
+                    if let attention = item.attention, attention >= .working {
+                        AgentStateMark(attention: attention)
+                    }
+                    Text(item.isZoomed ? item.name + " Z" : item.name)
+                        .font(.system(size: 11.5, weight: item.isActive ? .semibold : .regular))
+                        .foregroundStyle(Color(item.isActive ? Chrome.textPrimary : Chrome.textSecondary))
+                        .italic(item.isPending)
+                        .lineLimit(1)
                 }
-                Text(item.isZoomed ? item.name + " Z" : item.name)
-                    .font(.system(size: 11.5, weight: item.isActive ? .semibold : .regular))
-                    .foregroundStyle(Color(item.isActive ? Chrome.textPrimary : Chrome.textSecondary))
-                    .italic(item.isPending)
-                    .lineLimit(1)
+                .padding(.leading, 10)
+                .padding(.trailing, onClose == nil ? 10 : 3)
+                .frame(height: WorkspaceTabStrip.height - 2)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
-            .frame(height: WorkspaceTabStrip.height - 2)
-            .background {
-                // 활성 면은 렌더 서버에서 페이드한다 — 탭을 바꾸는 순간은 메인 스레드가 새 배치를 그리느라
-                // 바빠서, SwiftUI 페이드는 몇 장면으로 끊겼다(SEOL 10/31). 호버 면은 페이드 없이 바로 바뀐다.
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color(isHovering && !item.isActive ? Chrome.hover : .clear))
-                    FadingFill(isOn: item.isActive, color: Chrome.accent.withAlphaComponent(0.16))
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(Color(Chrome.textTertiary))
+                        .frame(width: 12, height: 12)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("탭 닫기 · 세션은 뒤에서 계속 돈다")
+                .opacity(isHovering ? 1 : 0)
+                .allowsHitTesting(isHovering)
             }
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .padding(.trailing, onClose == nil ? 0 : 5)
+        .frame(height: WorkspaceTabStrip.height - 2)
+        .background {
+            // 활성 면은 렌더 서버에서 페이드한다 — 탭을 바꾸는 순간은 메인 스레드가 새 배치를 그리느라
+            // 바빠서, SwiftUI 페이드는 몇 장면으로 끊겼다(SEOL 10/31). 호버 면은 페이드 없이 바로 바뀐다.
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(isHovering && !item.isActive ? Chrome.hover : .clear))
+                FadingFill(isOn: item.isActive, color: Chrome.accent.withAlphaComponent(0.16))
+            }
+        }
         .onHover { isHovering = $0 }
         // 한 번 누르면 바로 고른다. 두 번 누르기는 나란히(simultaneous) 받아 첫 클릭을 지연시키지 않는다.
         .simultaneousGesture(TapGesture(count: 2).onEnded { rename() })

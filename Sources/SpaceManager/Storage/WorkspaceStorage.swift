@@ -127,12 +127,17 @@ class WorkspaceStorage: ObservableObject {
 
     /// scene에 보존된 ID로 자기 상태만 claim한다. 복원 창의 생성 순서와 무관하다.
     func claimWindowState(id: UUID) -> WindowState? {
-        guard let state = Self.exactUnclaimedState(
+        guard var state = Self.exactUnclaimedState(
             id: id,
             states: windowStates,
             claimedIDs: claimedWindowStateIds
         ) else { return nil }
         markClaimed(state.id)
+        if state.closedAt != nil, let index = windowStates.firstIndex(where: { $0.id == id }) {
+            state.closedAt = nil
+            windowStates[index] = state
+            saveWindowStates()
+        }
         return state
     }
 
@@ -149,13 +154,71 @@ class WorkspaceStorage: ObservableObject {
 
     /// scene value가 없던 구 버전 상태의 1회 migration 경로. 새 복원 경로는 ID claim만 쓴다.
     func claimNextWindowState() -> WindowState? {
+        // 떠 있던 창이 먼저다. 그런 창이 없으면(마지막 창을 닫고 끈 경우) 가장 늦게 닫은 창을 돌려준다.
         guard let state = windowStates.first(where: {
             !claimedWindowStateIds.contains($0.id)
                 && !Self.isDiscardableEmptyWorkspaceState($0)
+                && $0.closedAt == nil
         }) else {
-            return nil
+            return claimLastClosedWindowState()
         }
         markClaimed(state.id)
+        return state
+    }
+
+    // MARK: - Closed windows
+
+    /// 닫은 창을 몇 개까지 기억하는가. 넘치면 오래된 것부터 버린다.
+    static let closedWindowLimit = 5
+
+    /// 창을 닫는다. 워크스페이스가 있는 창은 지우지 않고 닫은 때만 적어 둔다 — 창을 닫았다고 사이드바 목록을
+    /// 잃지 않게. 빈 창은 남길 것이 없으니 지운다.
+    func closeWindowState(id: UUID, now: Date = Date()) {
+        claimedWindowStateIds.remove(id)
+        windowStates = Self.closing(id: id, states: windowStates, now: now)
+        saveWindowStates()
+    }
+
+    static func closing(id: UUID, states: [WindowState], now: Date,
+                        limit: Int = closedWindowLimit) -> [WindowState] {
+        var result = states
+        guard let index = result.firstIndex(where: { $0.id == id }) else { return result }
+        if result[index].workspaces?.isEmpty ?? true {
+            result.remove(at: index)
+            return result
+        }
+        result[index].closedAt = now
+        let closed = result.filter { $0.closedAt != nil }.sorted { $0.closedAt! > $1.closedAt! }
+        let dropped = Set(closed.dropFirst(limit).map(\.id))
+        return result.filter { !dropped.contains($0.id) }
+    }
+
+    /// 가장 늦게 닫은 창.
+    static func lastClosed(states: [WindowState], claimedIDs: Set<UUID>) -> WindowState? {
+        states.filter { $0.closedAt != nil && !claimedIDs.contains($0.id) }
+            .max { $0.closedAt! < $1.closedAt! }
+    }
+
+    var lastClosedWindowState: WindowState? {
+        Self.lastClosed(states: windowStates, claimedIDs: claimedWindowStateIds)
+    }
+
+    /// 가장 늦게 닫은 창을 다시 연다. `id`를 주면 그 상태를 새 id로 옮긴다 — 새 창의 scene이 이미 자기 id를
+    /// 갖고 있을 때(⌘N) 둘이 어긋나지 않게.
+    func claimLastClosedWindowState(as id: UUID? = nil) -> WindowState? {
+        guard var state = lastClosedWindowState else { return nil }
+        state.closedAt = nil
+        if let id, id != state.id {
+            windowStates.removeAll { $0.id == state.id }
+            state = WindowState(id: id, kind: state.kind, selectedWorkspaceId: state.selectedWorkspaceId,
+                                workspaces: state.workspaces, appearance: state.appearance, frame: state.frame,
+                                isZoomed: state.isZoomed, isFullscreen: state.isFullscreen)
+            windowStates.append(state)
+        } else if let index = windowStates.firstIndex(where: { $0.id == state.id }) {
+            windowStates[index] = state
+        }
+        markClaimed(state.id)
+        saveWindowStates()
         return state
     }
 
@@ -167,10 +230,12 @@ class WorkspaceStorage: ObservableObject {
         windowStates.contains { $0.id == id }
     }
 
+    /// 시작할 때 다시 띄울 창. 사용자가 닫은 창은 들지 않는다.
     func unclaimedWindowStates() -> [WindowState] {
         windowStates.filter {
             !claimedWindowStateIds.contains($0.id)
                 && !Self.isDiscardableEmptyWorkspaceState($0)
+                && $0.closedAt == nil
         }
     }
 
