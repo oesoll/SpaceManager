@@ -20,7 +20,7 @@ For a manual install, follow [seol's installation steps](https://github.com/oeso
 
 In SpaceManager, press **⇧⌘N** and choose a project folder. A new workspace starts with one shell. Click **+** in the tab strip to add a pane to the current tab, or press **⌘T** for a new tab.
 
-In **Settings (⌘,) → 창 배치**, choose **정결** (default) for tabs above the panes and window controls in the sidebar. **기존** hides the window controls and puts the tabs in a notch at the bottom left. The choice applies to all workspaces and persists across launches. Switching layouts keeps the current tab and its terminal sessions open.
+In **Settings (⌘,) → 창 배치**, choose **정결** (default) for tabs above the panes or **기존** for tabs in a notch at the bottom left. Both layouts keep the window controls in the upper-left corner. The choice applies to all workspaces and persists across launches. Switching layouts keeps the current tab and its terminal sessions open.
 
 Or run this from a trusted project directory to put a shell on the left and Codex on the right. Choose unused names for `demo` and `review`.
 

@@ -142,24 +142,28 @@ final class PaneCaptureTests: XCTestCase {
         let first = try XCTUnwrap(appState.layoutTerminals.session(for: "p-a", in: layout, workspace: workspace).terminalView)
         let selected = try XCTUnwrap(appState.displayedTab(of: layout)?.id)
         let focused = appState.focusedLayoutPane
+        let lights = try XCTUnwrap(IntegratedTrafficLightNSView.host(in: window))
+        let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
         XCTAssertTrue(window.makeFirstResponder(first))
         for style in [initial, initial == .top ? .classic : .top, initial] {
             defaults.set(style.rawValue, forKey: WindowLayoutStyle.preference)
             RunLoop.main.run(until: Date().addingTimeInterval(0.55))
-            let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
-            WindowSurfacePolicy.updateWindowControls(window)
+            XCTAssertTrue(IntegratedTrafficLightNSView.host(in: window) === lights)
+            for type in buttons {
+                let button = try XCTUnwrap(window.standardWindowButton(type))
+                XCTAssertTrue(button.superview === lights)
+                XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
+            }
+            let controls = lights.convert(lights.bounds, to: nil)
+            XCTAssertEqual(controls.minX, 22, accuracy: 1)
+            XCTAssertEqual(window.frame.height - controls.midY, 28, accuracy: 1)
             XCTAssertEqual(appState.displayedTab(of: layout)?.id, selected)
             XCTAssertEqual(appState.focusedLayoutPane, focused)
             XCTAssertTrue(first === appState.layoutTerminals.session(for: "p-a", in: layout, workspace: workspace).terminalView)
             XCTAssertTrue(window.firstResponder === first)
-            if style == .top {
-                XCTAssertFalse(close.isHiddenOrHasHiddenAncestor)
-                XCTAssertTrue(close.superview is IntegratedTrafficLightNSView)
-                let closeInWindow = close.convert(close.bounds, to: nil)
-                XCTAssertEqual(closeInWindow.minX, 22, accuracy: 1)
-            } else {
-                XCTAssertTrue(close.isHidden)
-                XCTAssertFalse(close.superview is IntegratedTrafficLightNSView)
+            if style == .classic {
+                let pane = first.convert(first.bounds, to: nil)
+                XCTAssertGreaterThanOrEqual(pane.minX, controls.maxX + ContentView.cardGap)
             }
         }
     }
@@ -248,7 +252,7 @@ final class PaneCaptureTests: XCTestCase {
         let style = WindowLayoutStyle(rawValue: ProcessInfo.processInfo.environment["SM_CAPTURE_LAYOUT"] ?? "")
             ?? WindowLayoutStyle.initial
         let compact = ProcessInfo.processInfo.environment["SM_CAPTURE_COMPACT"] == "1"
-        let x = (compact ? Sidebar.compactWidth : Sidebar.workspaceWidth) + 16
+        let x = (compact ? style.compactSidebarWidth : Sidebar.workspaceWidth) + 16
         let area = CGRect(x: x, y: 8 + style.tabRowHeight, width: content.bounds.width - x - 8,
                           height: content.bounds.height - style.tabRowHeight - 16)
         let leftWidth = ((area.width - 8) * 0.55).rounded()
@@ -302,7 +306,7 @@ final class PaneCaptureTests: XCTestCase {
         let style = WindowLayoutStyle(rawValue: ProcessInfo.processInfo.environment["SM_CAPTURE_LAYOUT"] ?? "")
             ?? WindowLayoutStyle.initial
         let compact = ProcessInfo.processInfo.environment["SM_CAPTURE_COMPACT"] == "1"
-        let x = (compact ? Sidebar.compactWidth : Sidebar.workspaceWidth) + 16
+        let x = (compact ? style.compactSidebarWidth : Sidebar.workspaceWidth) + 16
         let area = CGRect(x: x, y: 8 + style.tabRowHeight, width: content.bounds.width - x - 8,
                           height: content.bounds.height - style.tabRowHeight - 16)
         let leftWidth = ((area.width - 8) * 0.55).rounded()

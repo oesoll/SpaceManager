@@ -108,31 +108,29 @@ extension ContentView {
     static let cardRadius: CGFloat = 12
 }
 
-/// 두 배치에서 같은 터미널과 사이드바를 유지한다. 신호등은 44pt로 접히는 사이드바 바깥에 고정한다.
+/// 두 배치에서 같은 터미널과 사이드바를 유지한다. 신호등은 사이드바를 접거나 탭을 옮겨도 같은 자리에 둔다.
 struct WorkspaceSurface: View {
     @Binding var isCompact: Bool
     @AppStorage(WindowLayoutStyle.preference) private var style = WindowLayoutStyle.initial
 
     var body: some View {
         HStack(spacing: ContentView.cardGap) {
-            SidebarView(isCompact: $isCompact, style: style)
-                .frame(width: isCompact ? Sidebar.compactWidth : Sidebar.workspaceWidth)
+            SidebarView(isCompact: $isCompact)
+                .frame(width: isCompact ? style.compactSidebarWidth : Sidebar.workspaceWidth)
                 .clipShape(RoundedRectangle(cornerRadius: ContentView.cardRadius, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: ContentView.cardRadius, style: .continuous)
                         .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
                 }
-                .padding(.top, isCompact ? style.tabRowHeight : 0)
+                .padding(.top, isCompact ? WindowLayoutStyle.headerHeight : 0)
 
             TerminalAreaView(style: style, isCompact: isCompact)
         }
         .overlay(alignment: .topLeading) {
-            if style == .top {
-                IntegratedTrafficLights()
-                    .frame(width: WindowLayoutStyle.lightsWidth, height: WorkspaceTabStrip.height)
-                    .padding(.leading, WindowLayoutStyle.titleInset)
-                    .padding(.top, ContentView.cardGap)
-            }
+            IntegratedTrafficLights()
+                .frame(width: WindowLayoutStyle.lightsWidth, height: WorkspaceTabStrip.height)
+                .padding(.leading, WindowLayoutStyle.titleInset)
+                .padding(.top, ContentView.cardGap)
         }
         .padding(ContentView.cardGap)
         .background(Color(Chrome.canvas))

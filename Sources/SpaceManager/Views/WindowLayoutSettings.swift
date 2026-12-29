@@ -8,9 +8,17 @@ enum WindowLayoutStyle: String, CaseIterable {
     static let titleInset: CGFloat = 14
     static let lightsWidth: CGFloat = 54
 
-    var tabRowHeight: CGFloat { self == .top ? WorkspaceTabStrip.height + 2 * ContentView.cardGap : 0 }
+    static let headerHeight = WorkspaceTabStrip.height + 2 * ContentView.cardGap
+
+    var tabRowHeight: CGFloat { self == .top ? Self.headerHeight : 0 }
+
+    // 하단 탭에서는 터미널이 창 맨 위까지 오므로 신호등 오른쪽에 카드 간격을 남긴다.
+    var compactSidebarWidth: CGFloat {
+        self == .top ? Sidebar.compactWidth : max(Sidebar.compactWidth, Self.titleInset + Self.lightsWidth)
+    }
+
     var name: String { self == .top ? "정결" : "기존" }
-    var detail: String { self == .top ? "상단 탭 · 신호등 표시" : "하단 노치 · 신호등 숨김" }
+    var detail: String { self == .top ? "상단 탭" : "하단 탭" }
 }
 
 struct WindowLayoutSettings: View {
@@ -52,12 +60,10 @@ struct WindowLayoutSettings: View {
     private func thumbnail(_ option: WindowLayoutStyle) -> some View {
         HStack(spacing: 4) {
             VStack(alignment: .leading, spacing: 5) {
-                if option == .top {
-                    HStack(spacing: 2) {
-                        ForEach(0..<3, id: \.self) { _ in Circle().frame(width: 4, height: 4) }
-                    }
-                    .foregroundStyle(Color(Chrome.textSecondary))
+                HStack(spacing: 2) {
+                    ForEach(0..<3, id: \.self) { _ in Circle().frame(width: 4, height: 4) }
                 }
+                .foregroundStyle(Color(Chrome.textSecondary))
                 ForEach(0..<3, id: \.self) { i in
                     Capsule().fill(Color(i == 0 ? Chrome.textSecondary : Chrome.selection))
                         .frame(width: 21, height: 3)
