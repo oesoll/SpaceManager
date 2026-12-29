@@ -7,10 +7,14 @@ enum WindowSurfacePolicy {
         window.backgroundColor = .clear
     }
 
-    /// 시스템 신호등은 숨긴다(작업 창은 처음부터 그랬다).
+    @MainActor
     static func updateWindowControls(_ window: NSWindow) {
-        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-            window.standardWindowButton(type)?.isHidden = true
+        if let host = IntegratedTrafficLightNSView.host(in: window) {
+            host.attachButtonsIfNeeded()
+        } else {
+            for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                window.standardWindowButton(type)?.isHidden = true
+            }
         }
     }
 }
@@ -235,5 +239,27 @@ final class WindowBindingNSView: NSView {
             isZoomed: isZoomed,
             isFullscreen: isFullscreen
         )
+    }
+}
+
+/// 상단에서 탭이 차지하지 않는 부분만 창 끌기와 더블 클릭을 받는다.
+struct WindowDragSurface: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ view: DragView, context: Context) {}
+
+    final class DragView: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            guard let window else { return }
+            if event.clickCount == 2 {
+                switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+                case "Minimize": window.performMiniaturize(nil)
+                case "None": break
+                default: window.performZoom(nil)
+                }
+            } else {
+                window.performDrag(with: event)
+            }
+        }
     }
 }

@@ -86,7 +86,13 @@ final class PaneCaptureTests: XCTestCase {
         ]), now: now)
 
         // 오른쪽 노치(화면 밖 에이전트)는 세션 층이 없는 격리 홈에서는 비어 있다.
-        let window = try openWindow(CaptureLayout(appState: appState), dark: appearance == "dark")
+        let style = WindowLayoutStyle(rawValue: ProcessInfo.processInfo.environment["SM_CAPTURE_LAYOUT"] ?? "")
+            ?? WindowLayoutStyle.initial
+        let suite = "PaneCapture-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        if style != .top { defaults.set(style.rawValue, forKey: WindowLayoutStyle.preference) }
+        let window = try openWindow(CaptureLayout(appState: appState).defaultAppStorage(defaults), dark: appearance == "dark")
         defer { window.orderOut(nil) }
         LayoutDirectory.shared.reloadLocal()
         RunLoop.main.run(until: Date().addingTimeInterval(1.5))
@@ -113,6 +119,10 @@ final class PaneCaptureTests: XCTestCase {
             .appendingPathComponent(".build/window-capture")
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         try png.write(to: out.appendingPathComponent("layout-\(appearance).png"))
+        if ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"] == "layout" {
+            try checkLayoutSwitch(appState: appState, layout: layout, workspace: workspace,
+                                  window: window, defaults: defaults, initial: style)
+        }
         if measureTabs { try measureTabSwitches(appState: appState, window: window, out: out) }
         if ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"] == "swap" {
             try dragToSwap(appState: appState, layout: layout, window: window, out: out)
@@ -124,6 +134,34 @@ final class PaneCaptureTests: XCTestCase {
             try measureSplitMotion(appState: appState, layout: layout, workspace: workspace, window: window, out: out)
         }
         for session in appState.layoutTerminals.all { session.cleanup(force: true) }
+    }
+
+    @MainActor
+    private func checkLayoutSwitch(appState: AppState, layout: WorkspaceLayout, workspace: Workspace,
+                                   window: NSWindow, defaults: UserDefaults, initial: WindowLayoutStyle) throws {
+        let first = try XCTUnwrap(appState.layoutTerminals.session(for: "p-a", in: layout, workspace: workspace).terminalView)
+        let selected = try XCTUnwrap(appState.displayedTab(of: layout)?.id)
+        let focused = appState.focusedLayoutPane
+        XCTAssertTrue(window.makeFirstResponder(first))
+        for style in [initial, initial == .top ? .classic : .top, initial] {
+            defaults.set(style.rawValue, forKey: WindowLayoutStyle.preference)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+            let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
+            WindowSurfacePolicy.updateWindowControls(window)
+            XCTAssertEqual(appState.displayedTab(of: layout)?.id, selected)
+            XCTAssertEqual(appState.focusedLayoutPane, focused)
+            XCTAssertTrue(first === appState.layoutTerminals.session(for: "p-a", in: layout, workspace: workspace).terminalView)
+            XCTAssertTrue(window.firstResponder === first)
+            if style == .top {
+                XCTAssertFalse(close.isHiddenOrHasHiddenAncestor)
+                XCTAssertTrue(close.superview is IntegratedTrafficLightNSView)
+                let closeInWindow = close.convert(close.bounds, to: nil)
+                XCTAssertEqual(closeInWindow.minX, 22, accuracy: 1)
+            } else {
+                XCTAssertTrue(close.isHidden)
+                XCTAssertFalse(close.superview is IntegratedTrafficLightNSView)
+            }
+        }
     }
 
     /// ⌘D(고르는 상자 자리 열기)와 취소: 카드가 몇 장면에 걸쳐 움직이는지, 메인 스레드가 프레임을 놓치는지,
@@ -207,7 +245,12 @@ final class PaneCaptureTests: XCTestCase {
     private func dragToSwap(appState: AppState, layout: WorkspaceLayout, window: NSWindow, out: URL) throws {
         let content = try XCTUnwrap(window.contentView)
         // 영역: 바깥 여백 8 + 사이드바 184 + 간격 8. p-a가 0.55, 오른쪽 열이 0.45(위아래 반씩).
-        let area = CGRect(x: 200, y: 8, width: content.bounds.width - 208, height: content.bounds.height - 16)
+        let style = WindowLayoutStyle(rawValue: ProcessInfo.processInfo.environment["SM_CAPTURE_LAYOUT"] ?? "")
+            ?? WindowLayoutStyle.initial
+        let compact = ProcessInfo.processInfo.environment["SM_CAPTURE_COMPACT"] == "1"
+        let x = (compact ? Sidebar.compactWidth : Sidebar.workspaceWidth) + 16
+        let area = CGRect(x: x, y: 8 + style.tabRowHeight, width: content.bounds.width - x - 8,
+                          height: content.bounds.height - style.tabRowHeight - 16)
         let leftWidth = ((area.width - 8) * 0.55).rounded()
         let right = CGRect(x: area.minX + leftWidth + 8, y: area.minY, width: area.width - leftWidth - 8, height: area.height)
         let grab = CGPoint(x: right.midX - 60, y: right.minY + 3)
@@ -256,7 +299,12 @@ final class PaneCaptureTests: XCTestCase {
     @MainActor
     private func dragToDock(appState: AppState, layout: WorkspaceLayout, window: NSWindow, out: URL) throws {
         let content = try XCTUnwrap(window.contentView)
-        let area = CGRect(x: 200, y: 8, width: content.bounds.width - 208, height: content.bounds.height - 16)
+        let style = WindowLayoutStyle(rawValue: ProcessInfo.processInfo.environment["SM_CAPTURE_LAYOUT"] ?? "")
+            ?? WindowLayoutStyle.initial
+        let compact = ProcessInfo.processInfo.environment["SM_CAPTURE_COMPACT"] == "1"
+        let x = (compact ? Sidebar.compactWidth : Sidebar.workspaceWidth) + 16
+        let area = CGRect(x: x, y: 8 + style.tabRowHeight, width: content.bounds.width - x - 8,
+                          height: content.bounds.height - style.tabRowHeight - 16)
         let leftWidth = ((area.width - 8) * 0.55).rounded()
         let left = CGRect(x: area.minX, y: area.minY, width: leftWidth, height: area.height)
         let right = CGRect(x: area.minX + leftWidth + 8, y: area.minY, width: area.width - leftWidth - 8, height: area.height)
@@ -313,8 +361,8 @@ final class PaneCaptureTests: XCTestCase {
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         window.contentView = NSHostingView(rootView: root)
         NSApp.setActivationPolicy(.accessory)
-        window.level = .floating
-        window.orderFrontRegardless()
+        WindowSurfacePolicy.updateWindowControls(window)
+        window.orderBack(nil)
         RunLoop.main.run(until: Date().addingTimeInterval(2.0))
         return window
     }
@@ -335,30 +383,17 @@ private final class CaptureWindow: NSWindow {
     override var canBecomeKey: Bool { true }
 }
 
-/// ContentView의 작업 창 배치와 같다(단색 바탕, 사이드바 카드 184, 터미널 카드, 8 간격, 12 라운딩).
+/// 실제 창과 같은 레이아웃을 띄운다.
 private struct CaptureLayout: View {
     @ObservedObject var appState: AppState
     @StateObject private var terminalLayout = TerminalLayoutTransition()
-    @State private var compact = false
+    @State private var compact = ProcessInfo.processInfo.environment["SM_CAPTURE_COMPACT"] == "1"
 
     var body: some View {
-        HStack(spacing: 8) {
-            SidebarView(isCompact: $compact)
-                .frame(width: Sidebar.workspaceWidth)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(rim)
-            TerminalAreaView()
-        }
-        .padding(8)
-        .background(Color(Chrome.canvas))
-        .ignoresSafeArea(.container, edges: .top)
-        .environmentObject(appState)
-        .environmentObject(terminalLayout)
-        .preferredColorScheme(appState.preferredAppearance == "light" ? .light : .dark)
-    }
-
-    private var rim: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+        WorkspaceSurface(isCompact: $compact)
+            .ignoresSafeArea(.container, edges: .top)
+            .environmentObject(appState)
+            .environmentObject(terminalLayout)
+            .preferredColorScheme(appState.preferredAppearance == "light" ? .light : .dark)
     }
 }

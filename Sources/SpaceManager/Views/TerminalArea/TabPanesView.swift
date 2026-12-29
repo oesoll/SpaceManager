@@ -583,7 +583,9 @@ struct LayoutTabView: View {
                      onMoveToFine: agent(for: id) != nil && !isInTmux(id)
                         ? { appState.moveLayoutPaneToFine(id, in: layout) } : nil,
                      onHoverFocus: isShown && multiple && pending == nil && drag == nil && swap == nil ? {
-                         guard mayFocus(), focused != id else { return }
+                         guard mayFocus(), focused != id, NSEvent.pressedMouseButtons == 0,
+                               let window = session.terminalView?.window, NSApp.isActive, NSApp.keyWindow === window,
+                               interaction.acceptsHover(at: NSEvent.mouseLocation) else { return }
                          appState.focusLayoutPane(id, in: layout)
                          session.focusTerminal { mayFocus(id) }
                      } : nil,

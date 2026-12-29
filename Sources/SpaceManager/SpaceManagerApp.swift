@@ -71,6 +71,10 @@ struct SpaceManagerApp: App {
         .commands {
             AppCommands()
         }
+
+        Settings {
+            WindowLayoutSettings()
+        }
     }
 }
 

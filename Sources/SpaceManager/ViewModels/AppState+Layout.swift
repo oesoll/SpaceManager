@@ -14,6 +14,20 @@ struct LayoutPresetDestination: Equatable {
 /// 화면은 명령의 결과를 기다리지 않는다. 클릭·끌기는 즉시 보이고(아래 `LayoutInteraction`),
 /// 파일의 새 version이 오면 그것으로 갈아 끼운다.
 final class LayoutInteraction: ObservableObject {
+    // Changing the tab position can move a pane under a stationary pointer.
+    // Ignore that enter event until the pointer itself moves, with no timer.
+    private var pointerAtLayoutChange: CGPoint?
+
+    func windowLayoutChanged(pointer: CGPoint) {
+        pointerAtLayoutChange = pointer
+    }
+
+    func acceptsHover(at pointer: CGPoint) -> Bool {
+        guard pointer != pointerAtLayoutChange else { return false }
+        pointerAtLayoutChange = nil
+        return true
+    }
+
     /// 고르는 상자를 띄운, 아직 데이터에 없는 자리.
     struct Pending: Equatable {
         let workspaceKey: String

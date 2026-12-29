@@ -5,6 +5,7 @@ import SwiftUI
 struct SidebarView: View {
     @EnvironmentObject var appState: AppState
     @Binding var isCompact: Bool
+    let style: WindowLayoutStyle
     @State private var isHoveringNew = false
     @State private var isHoveringTheme = false
     @State private var isHoveringToggle = false
@@ -23,15 +24,13 @@ struct SidebarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
-                Text("워크스페이스")
-                    .font(.system(size: 11, weight: .semibold))
-                    .tracking(0.2)
-                    .foregroundStyle(Color(Chrome.textSecondary))
-                    .lineLimit(1)
-                    .opacity(isCompact ? 0 : 1)
-                    .frame(width: isCompact ? 0 : nil, alignment: .leading)
-                    .clipped()
-                    .accessibilityHidden(isCompact)
+                if style == .classic && !isCompact {
+                    Text("워크스페이스")
+                        .font(.system(size: 11, weight: .semibold))
+                        .tracking(0.2)
+                        .foregroundStyle(Color(Chrome.textSecondary))
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 0)
                 HStack(spacing: 4) {
                     Button {
@@ -59,10 +58,10 @@ struct SidebarView: View {
                 sidebarToggle
                     .padding(.leading, isCompact ? 0 : 4)
             }
-            .frame(height: 24)
-            .padding(.horizontal, isCompact ? (Sidebar.compactWidth - 22) / 2 : 14)
-            .padding(.top, 14)
-            .padding(.bottom, 8)
+            .frame(height: WorkspaceTabStrip.height)
+            .padding(.horizontal, isCompact ? (Sidebar.compactWidth - 22) / 2 : WindowLayoutStyle.titleInset)
+            .padding(.top, style == .top ? ContentView.cardGap : 14)
+            .padding(.bottom, ContentView.cardGap)
 
             ScrollView {
                 WorkspaceListView(isCompact: isCompact)
