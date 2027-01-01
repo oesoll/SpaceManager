@@ -597,20 +597,6 @@ final class SessionStageDirector {
         watcher = nil
     }
 
-    /// 읽기 손잡이 하나에서만 쓰는 줄 모음(읽기 콜백은 한 큐에서 차례로 온다).
-    private final class LineBuffer: @unchecked Sendable {
-        private var data = Data()
-        func lines(adding chunk: Data) -> [Data] {
-            data.append(chunk)
-            var lines: [Data] = []
-            while let newline = data.firstIndex(of: UInt8(ascii: "\n")) {
-                lines.append(Data(data[data.startIndex..<newline]))
-                data.removeSubrange(data.startIndex...newline)
-            }
-            return lines
-        }
-    }
-
     deinit {
         presentation?.cancel()
         snapshotTimeout?.cancel()

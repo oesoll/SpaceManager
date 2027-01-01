@@ -161,8 +161,8 @@ private final class PanePeerIndex {
     }
 }
 
-/// Local session files signal changes. Periodic peer snapshots still cover remote
-/// hosts, liveness and missed filesystem notifications. All windows share one reader.
+/// Hears every machine's agents as they change (PeerStream). Where peer cannot do that yet, local session files
+/// signal changes and periodic snapshots cover the rest. All windows share one reader.
 final class PeerDirectory: ObservableObject {
     static let shared = PeerDirectory()
 
@@ -243,6 +243,47 @@ final class PeerDirectory: ObservableObject {
         [NSHomeDirectory() + "/.smux/bin/peer", "--all", "--json"]
     }
 
+    /// 바뀐 행만 흘려 주는 같은 목록. 듣는 동안은 목록을 읽지 않는다.
+    private var stream: PeerStream?
+    private var streaming = false
+    private var streamRetry = Date.distantPast
+    private var streamStop: DispatchWorkItem?
+
+    private func startStream() -> Bool {
+        streamStop?.cancel()
+        streamStop = nil
+        return MainActor.assumeIsolated {
+            if streaming, stream?.isRunning == true { return true }
+            guard command == Self.defaultCommand, Date() >= streamRetry else { return false }
+            let stream = self.stream ?? PeerStream(command: Self.defaultCommand + ["--watch"],
+                                                   onListing: { [weak self] in self?.apply($0) },
+                                                   onUnavailable: { [weak self] in self?.streamEnded() })
+            self.stream = stream
+            streaming = true
+            stream.start()
+            return streaming
+        }
+    }
+
+    /// 옛 판이거나 계속 끊긴다: 10분 동안 예전처럼 읽는다.
+    private func streamEnded() {
+        streaming = false
+        streamRetry = Date().addingTimeInterval(600)
+        if visible { setVisible(true) }
+    }
+
+    /// 창을 잠깐 가렸다 여는 동안은 듣던 것을 그대로 둔다.
+    private func stopStreamSoon() {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.visible else { return }
+            self.streaming = false
+            MainActor.assumeIsolated { self.stream?.stop() }
+        }
+        streamStop?.cancel()
+        streamStop = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: work)
+    }
+
     /// peer가 자기 기기를 부르는 이름. 실행 위치 "mac"과 같은 이름이어야 로컬 행을 가른다.
     static func readLocalHost() -> String {
         let file = NSHomeDirectory() + "/.smux/hostname"
@@ -293,8 +334,10 @@ final class PeerDirectory: ObservableObject {
         guard visible else {
             sessionWatcher.stop()
             changePending = false
+            if streaming { stopStreamSoon() }
             return
         }
+        if startStream() { return }
         quietReads = 0
         if command == Self.defaultCommand { sessionWatcher.start(path: Self.localSessionPath) }
         refresh()
@@ -309,7 +352,7 @@ final class PeerDirectory: ObservableObject {
 
     /// 지금 한 번 읽고, 다 읽은 뒤에 다음 번을 잡는다(겹쳐 돌지 않는다).
     func refresh() {
-        guard !inFlight else { return }
+        guard !inFlight, !streaming else { return }
         inFlight = true
         changePending = false
         timer?.invalidate()
@@ -406,16 +449,20 @@ final class PeerDirectory: ObservableObject {
         dismissedEpisodes.formIntersection(live)
     }
 
+    /// Finder에서 뜬 앱의 PATH에는 ~/.smux/bin과 Homebrew가 없다. peer는 ssh·tmux를 이름으로 부른다.
+    static func environment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let extra = [NSHomeDirectory() + "/.smux/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+        env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
+        return env
+    }
+
     private static func run(_ command: [String]) -> PeerListing? {
         guard let executable = command.first, FileManager.default.isExecutableFile(atPath: executable) else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = Array(command.dropFirst())
-        var env = ProcessInfo.processInfo.environment
-        // Finder에서 뜬 앱의 PATH에는 ~/.smux/bin과 Homebrew가 없다. peer는 ssh·tmux를 이름으로 부른다.
-        let extra = [NSHomeDirectory() + "/.smux/bin", "/opt/homebrew/bin", "/usr/local/bin"]
-        env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
-        process.environment = env
+        process.environment = environment()
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
