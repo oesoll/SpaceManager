@@ -252,23 +252,33 @@ enum FineControl {
         }
     }
 
+    static let supportedHarnesses: Set<String> = ["claude", "codex", "freehand", "agy"]
+
+    static func confirmsTab(_ data: Data, target: String, harness: String?) -> Bool {
+        guard let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = row["id"] as? String, UUID(uuidString: id) != nil,
+              row["smSession"] as? String == target, let kind = row["harness"] as? String else { return false }
+        return supportedHarnesses.contains(kind) && (harness == nil || harness == kind)
+    }
+
     /// `fine attach NAME[@HOST]`: Fine이 그 sm 세션에 붙은 탭을 연다(필요하면 Fine을 띄운다). 실패하면 그 까닭.
-    static func attach(_ target: String, completion: @escaping @MainActor (String?) -> Void) {
+    static func attach(_ target: String, harness: String?, completion: @escaping @MainActor (String?) -> Void) {
         let path = cli
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process(), output = Pipe()
             process.executableURL = URL(fileURLWithPath: path)
-            process.arguments = ["attach", target]
+            process.arguments = ["attach", target, "--json"] + (harness.map { ["--harness", $0] } ?? [])
             process.standardOutput = output
-            process.standardError = output
+            process.standardError = FileHandle.nullDevice
             var failure: String?
             do {
                 try process.run()
                 let data = output.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit()
                 if process.terminationStatus != 0 {
-                    let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                    failure = text.isEmpty ? "fine attach가 \(process.terminationStatus)로 끝났습니다" : text
+                    failure = "fine attach가 \(process.terminationStatus)로 끝났습니다"
+                } else if !confirmsTab(data, target: target, harness: harness) {
+                    failure = "Fine에서 \(target) 탭과 엔진을 확인하지 못했습니다"
                 }
             } catch { failure = "fine을 실행하지 못했습니다: \(error.localizedDescription)" }
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(failure) } }

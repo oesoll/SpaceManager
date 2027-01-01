@@ -29,7 +29,7 @@ final class GhosttyWeightTests: XCTestCase {
         let web = WKWebView(frame: NSRect(origin: .zero, size: half))
         root.addSubview(web)
         web.loadHTMLString("""
-        <html><body style="margin:0;background:#1e1e1e"><div style="font:13px Menlo;color:#d0d0d2;white-space:pre;padding:4px 0 0 0">\(Self.text)</div></body></html>
+        <html><body style="margin:0;background:#1b1c1f"><div style="font:13px Menlo;color:#d0d0d2;white-space:pre;padding:4px 0 0 0">\(Self.text)</div></body></html>
         """, baseURL: nil)
 
         let script = FileManager.default.temporaryDirectory.appendingPathComponent("weight-\(UUID().uuidString).sh")
@@ -94,7 +94,7 @@ final class GhosttyWeightTests: XCTestCase {
         return unsafeBitCast(symbol, to: CreateImage.self)(.null, 1 << 3, UInt32(window.windowNumber), 1)?.takeRetainedValue()
     }
 
-    /// 바탕(#1e1e1e)보다 밝은 만큼의 합(녹색 채널). 왼쪽 반 = 웹뷰, 오른쪽 반 = Ghostty.
+    /// 바탕(#1b1c1f)보다 밝은 만큼의 합(녹색 채널). 왼쪽 반 = 웹뷰, 오른쪽 반 = Ghostty.
     private static func ink(_ image: CGImage, left: Bool) -> Double {
         let width = image.width, height = image.height
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
@@ -109,7 +109,7 @@ final class GhosttyWeightTests: XCTestCase {
         for y in 0..<height {
             for x in from..<to {
                 let green = Double(pixels[(y * width + x) * 4 + 1])
-                sum += max(0, green - 0x1e)
+                sum += max(0, green - 0x1c)
             }
         }
         return sum

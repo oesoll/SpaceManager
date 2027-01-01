@@ -10,7 +10,7 @@ struct QuickSwitcherOverlay: View {
     @ObservedObject private var layouts = LayoutDirectory.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
-    @State private var selectedIndex = 0
+    @State private var selectedID: String?
     @State private var hoverArmed = false
     @FocusState private var isSearchFocused: Bool
 
@@ -143,9 +143,24 @@ struct QuickSwitcherOverlay: View {
     }
 
     private func moveSelection(by delta: Int) {
-        let count = entries.count
-        guard count > 0 else { selectedIndex = 0; return }
-        selectedIndex = (selectedIndex + delta + count) % count
+        let list = entries
+        guard !list.isEmpty else { selectedID = nil; return }
+        guard let index = list.firstIndex(where: { $0.id == selectedID }) else {
+            selectedID = delta > 0 ? list.first?.id : list.last?.id
+            return
+        }
+        selectedID = list[(index + delta + list.count) % list.count].id
+    }
+
+    private func confirmSelection() {
+        let list = entries
+        guard let selectedID else { return }
+        // A refresh may reorder the rows, or remove the agent entirely.
+        guard let selected = list.first(where: { $0.id == selectedID }) else {
+            self.selectedID = list.first?.id
+            return
+        }
+        execute(selected)
     }
 
     var body: some View {
@@ -181,12 +196,12 @@ struct QuickSwitcherOverlay: View {
                                     }
                                     QuickSwitcherRow(
                                         entry: entry,
-                                        isSelected: index == min(selectedIndex, max(0, currentEntries.count - 1))
+                                        isSelected: selectedID == entry.id
                                     ) {
                                         execute(entry)
                                     }
                                     .id(entry.id)
-                                    .onHover { inside in if inside && hoverArmed { selectedIndex = index } }
+                                    .onHover { inside in if inside && hoverArmed { selectedID = entry.id } }
                                 }
                             }
                             .padding(.horizontal, 6)
@@ -199,9 +214,11 @@ struct QuickSwitcherOverlay: View {
                                 scroller.scrollTo(first.id, anchor: .top)
                             }
                         }
-                        .onChange(of: selectedIndex) { _, idx in
-                            guard idx >= 0, idx < currentEntries.count else { return }
-                            scroller.scrollTo(currentEntries[idx].id, anchor: .center)
+                        .onChange(of: selectedID) { _, id in
+                            if let id = id ?? currentEntries.first?.id { scroller.scrollTo(id, anchor: .center) }
+                        }
+                        .onChange(of: currentEntries.map(\.id)) { _, ids in
+                            if let id = selectedID, ids.contains(id) { scroller.scrollTo(id, anchor: .center) }
                         }
                     }
                 }
@@ -210,28 +227,23 @@ struct QuickSwitcherOverlay: View {
             }
             .frame(width: 480)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color(Chrome.hairline), lineWidth: 1))
             .shadow(color: .black.opacity(0.32), radius: 28, y: 12)
             .padding(.top, 64)
             .transition(reduceMotion ? .opacity
                         : .scale(scale: 0.97, anchor: .top).combined(with: .opacity))
         }
         .onAppear {
-            selectedIndex = 0
+            selectedID = currentEntries.first?.id
             hoverArmed = false
             DispatchQueue.main.async { isSearchFocused = true }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { hoverArmed = true }
         }
-        .onChange(of: query) { _, _ in selectedIndex = 0 }
+        .onChange(of: query) { _, _ in selectedID = entries.first?.id }
         .onKeyPress(.upArrow) { moveSelection(by: -1); return .handled }
         .onKeyPress(.downArrow) { moveSelection(by: 1); return .handled }
         .onKeyPress(.escape) { close(); return .handled }
         .onKeyPress(.return) {
-            let list = entries
-            if !list.isEmpty {
-                execute(list[min(selectedIndex, list.count - 1)])
-            }
+            confirmSelection()
             return .handled
         }
     }
@@ -246,10 +258,7 @@ struct QuickSwitcherOverlay: View {
                 .font(.system(size: 14))
                 .foregroundStyle(Color(Chrome.textPrimary))
                 .focused($isSearchFocused)
-                .onSubmit {
-                    let list = entries
-                    if !list.isEmpty { execute(list[min(selectedIndex, list.count - 1)]) }
-                }
+                .onSubmit(confirmSelection)
             if !query.isEmpty {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")

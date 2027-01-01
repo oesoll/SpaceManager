@@ -33,7 +33,7 @@ enum WaitingEntry: Identifiable {
 struct WaitingSection: View {
     let entries: [WaitingEntry]
     var isCompact = false
-    private enum Page: Equatable { case list, answer(String, fromList: Bool) }
+    private enum Page: Equatable { case list, answer(String) }
     @State private var page: Page = .list
     @State private var presented = false
     @State private var busy = false
@@ -48,123 +48,39 @@ struct WaitingSection: View {
     var body: some View {
         Group {
             if !entries.isEmpty {
-                if isCompact {
-                    compactDock
-                } else {
-                    expandedDock
+                Button {
+                    page = .list
+                    failure = nil
+                    presented = true
+                } label: {
+                    HStack(spacing: 6) {
+                        if !isCompact {
+                            Text("내 차례")
+                            Spacer(minLength: 2)
+                        }
+                        Text("\(entries.count)")
+                            .monospacedDigit()
+                            .foregroundStyle(Color(Chrome.accent))
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(isHoveringHeader ? Chrome.textPrimary : Chrome.textSecondary))
+                    .padding(.horizontal, isCompact ? 0 : 10)
+                    .frame(maxWidth: .infinity, minHeight: Sidebar.rowHeight)
+                    .background(Color(isHoveringHeader ? Chrome.hover : .clear),
+                                in: RoundedRectangle(cornerRadius: Sidebar.listCornerRadius))
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(PressScaleStyle())
+                .onHover { isHoveringHeader = $0 }
+                .padding(.horizontal, Sidebar.listInset)
+                .padding(.bottom, Sidebar.listInset)
+                .help("내 차례 전체 보기")
+                .accessibilityLabel("내 차례 \(entries.count)개 전체 보기")
+                .accessibilityIdentifier("waiting.expand")
             }
         }
-        .animation(trayAnimation, value: entries.map(\.id))
-        .animation(trayAnimation, value: isCompact)
-        // Read the destination in the presenter: the first click may select a question and
-        // open the sheet in one transaction, before the sheet has observed any state.
+        .animation(trayAnimation, value: entries.isEmpty)
         .sheet(isPresented: $presented) { [page] in modal(showing: page) }
-    }
-
-    private var compactDock: some View {
-        Button {
-            page = .list
-            failure = nil
-            presented = true
-        } label: {
-            VStack(spacing: 2) {
-                Circle()
-                    .fill(Color(Chrome.accent))
-                    .frame(width: 5, height: 5)
-                Text("\(entries.count)")
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(Color(Chrome.accent))
-            }
-            .frame(width: 30, height: 34)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(isHoveringHeader ? Chrome.hover : Chrome.pane))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressScaleStyle())
-        .onHover { isHoveringHeader = $0 }
-        .padding(.bottom, Sidebar.listInset)
-        .help("내 차례 전체 보기")
-        .accessibilityLabel("내 차례 \(entries.count)개 전체 보기")
-        .accessibilityIdentifier("waiting.expand")
-    }
-
-    private var expandedDock: some View {
-        VStack(spacing: 0) {
-            Button {
-                page = .list
-                failure = nil
-                presented = true
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color(Chrome.accent))
-                        .frame(width: 6, height: 6)
-                    Text("내 차례")
-                        .font(.system(size: 11, weight: .semibold))
-                        .tracking(0.2)
-                        .foregroundStyle(Color(isHoveringHeader ? Chrome.textPrimary : Chrome.textSecondary))
-                    Spacer(minLength: 4)
-                    Text("\(entries.count)")
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(Color(Chrome.accent))
-                        .padding(.horizontal, 6)
-                        .frame(height: 16)
-                        .background(Capsule().fill(Color(Chrome.accent).opacity(0.14)))
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(Color(Chrome.textTertiary))
-                }
-                .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity)
-                .frame(height: 30)
-                .background(
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 10,
-                        bottomLeadingRadius: 0,
-                        bottomTrailingRadius: 0,
-                        topTrailingRadius: 10,
-                        style: .continuous
-                    )
-                    .fill(Color(isHoveringHeader ? Chrome.hover : .clear))
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressScaleStyle())
-            .onHover { isHoveringHeader = $0 }
-            .help("내 차례 전체 보기")
-            .accessibilityLabel("내 차례 \(entries.count)개 전체 보기")
-            .accessibilityIdentifier("waiting.expand")
-
-            Rectangle()
-                .fill(Color(Chrome.hairline))
-                .frame(height: 1)
-                .padding(.horizontal, 8)
-
-            VStack(spacing: 0) {
-                ForEach(entries.prefix(3)) { entry in
-                    WaitingRow(entry: entry, summary: true) { activate(entry, fromList: false) }
-                }
-            }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 4)
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(Chrome.pane))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
-        )
-        .padding(.horizontal, Sidebar.listInset)
-        .padding(.bottom, Sidebar.listInset)
     }
 
     private func modal(showing destination: Page) -> some View {
@@ -181,7 +97,7 @@ struct WaitingSection: View {
                 case .list:
                     listBody
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: -10)))
-                case .answer(let id, _):
+                case .answer(let id):
                     answerBody(id: id)
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(x: 10)))
                 }
@@ -209,12 +125,10 @@ struct WaitingSection: View {
                     .font(.system(size: 15, weight: .semibold))
                     .tracking(-0.25)
                     .foregroundStyle(Color(Chrome.textPrimary))
-            case .answer(_, let fromList):
-                if fromList {
-                    SheetBackButton {
-                        page = .list
-                        failure = nil
-                    }
+            case .answer:
+                SheetBackButton {
+                    page = .list
+                    failure = nil
                 }
                 Text("답변하기")
                     .font(.system(size: 15, weight: .semibold))
@@ -244,7 +158,7 @@ struct WaitingSection: View {
                 ScrollView {
                     LazyVStack(spacing: 6) {
                         ForEach(entries) { entry in
-                            WaitingRow(entry: entry, summary: false) { activate(entry, fromList: true) }
+                            WaitingRow(entry: entry) { activate(entry) }
                         }
                     }
                     .padding(14)
@@ -331,13 +245,12 @@ struct WaitingSection: View {
         )
     }
 
-    private func activate(_ entry: WaitingEntry, fromList: Bool) {
+    private func activate(_ entry: WaitingEntry) {
         guard !busy else { return }
         failure = nil
         switch entry {
         case .question:
-            page = .answer(entry.id, fromList: fromList)
-            presented = true
+            page = .answer(entry.id)
         case .notice, .agent: open(entry)
         }
     }
@@ -350,7 +263,7 @@ struct WaitingSection: View {
             defer { busy = false }
             do {
                 try await AttentionAnswer.send(item, answer: text)
-                if case .answer(_, true) = page { page = .list } else { presented = false }
+                page = .list
             } catch { failure = "답을 못 보냈어요: \(error)" }
         }
     }
@@ -387,13 +300,9 @@ private struct SheetBackButton: View {
                 .frame(width: 24, height: 24)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color(hovering ? Chrome.hover : Chrome.pane))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
-                )
-                .contentShape(Rectangle())
+                        .fill(Color(hovering ? Chrome.hover : .clear))
+        )
+        .contentShape(Rectangle())
         }
         .buttonStyle(PressScaleStyle())
         .onHover { hovering = $0 }
@@ -430,7 +339,6 @@ private struct SheetCloseButton: View {
 
 private struct WaitingRow: View {
     let entry: WaitingEntry
-    let summary: Bool
     let activate: () -> Void
     @State private var hovering = false
     @ObservedObject private var peers = PeerDirectory.shared
@@ -470,52 +378,13 @@ private struct WaitingRow: View {
 
     var body: some View {
         Button(action: activate) {
-            if summary {
-                summaryContent
-            } else {
-                detailCardContent
-            }
+            detailCardContent
         }
         .buttonStyle(PressScaleStyle())
         .onHover { hovering = $0 }
         .help("\(name) · \(host)\n\(detail)\n\(isQuestion ? "답변하기" : "칸 열기")")
         .accessibilityLabel("\(name), \(tag), \(host), \(isQuestion ? "답변하기" : "칸 열기")")
         .accessibilityIdentifier("waiting.row.\(entry.id)")
-    }
-
-    private var summaryContent: some View {
-        HStack(spacing: 6) {
-            if let kind = agent?.kind {
-                HarnessIcon(kind: kind)
-                    .foregroundStyle(Color(HarnessTint.foreground(for: kind)))
-                    .frame(width: 11, height: 11)
-            } else {
-                Circle()
-                    .fill(Color(Chrome.accent).opacity(0.65))
-                    .frame(width: 5, height: 5)
-                    .frame(width: 11, height: 11)
-            }
-            Text(name)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color(Chrome.textPrimary))
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer(minLength: 4)
-            Text(tag)
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(Color(Chrome.accent))
-                .lineLimit(1)
-                .padding(.horizontal, 5.5)
-                .frame(height: 16)
-                .background(Capsule().fill(Color(Chrome.accent).opacity(0.12)))
-        }
-        .padding(.horizontal, 6)
-        .frame(height: 24)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color(hovering ? Chrome.hover : .clear))
-        )
-        .contentShape(Rectangle())
     }
 
     private var detailCardContent: some View {

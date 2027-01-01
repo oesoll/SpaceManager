@@ -16,9 +16,9 @@ Set up seol for me: read https://raw.githubusercontent.com/oesoll/seol/main/SETU
 
 ## Why it is designed this way
 
-Click the `+` in the bottom tab strip to add a shell or harness pane **inside the
-current tab**. To split a particular pane, right-click its top-right corner and
-choose **스플릿 뷰**.
+Click the `+` in the tab strip to add a shell or harness pane **inside the
+current tab**. Drag `+` to the edge where the new pane should go, or right-click
+the top-right corner of a pane and choose **스플릿 뷰**.
 
 Hold `+` to open a **new tab** with the team preset picker. The choices come
 from `orch team kinds`; the small team puts its lead on the left and two workers
@@ -26,9 +26,9 @@ on the right. You can change the layout and the models and save that combination
 for next time. No team is launched until you confirm. Team presets require
 `orch`; opening an ordinary shell does not.
 
-**내 차례** at the bottom of the sidebar previews up to three pending items.
-Click its count to see the full queue, or click a question to read and answer
-it in a sheet. Notices without a reply address still open their agent pane.
+**내 차례** appears at the bottom of the sidebar with a count when you have
+pending items. Click the row to see the queue and answer questions in a sheet.
+Notices without a reply address open their agent pane.
 
 ### Sessions belong to seol, not to the app
 
@@ -44,7 +44,7 @@ Terminals used to be a `WKWebView` running xterm.js. Every web view started its 
 
 The terminal layer lives in a sibling package, `../GhosttyTerminal`, which Fine uses too, so a fix to input, rendering or the engine lands in both apps at once. It applies three small patches to libghostty (`../GhosttyTerminal/scripts/ghostty-patches/`): `login(1)` runs quietly so no pane prints "Last login"; a pane without focus draws no cursor, not even Ghostty's hollow box, so only the pane that takes keys shows one; and two-cell glyphs (Korean from the system fallback font, which is narrower than two cells) are centred in their cells, in text and in the composing preedit, so the spacing is even and the preedit underline sits under the glyph.
 
-Workspace windows place a sidebar card and a terminal card on a flat canvas, separated by hairlines rather than shadows. Each sidebar row shows a folder icon (its color can be set per workspace from the context menu), the name, the activity dot, and where it runs (`mac`, `arch`, …). The sidebar button switches between the full sidebar and a compact rail of colored folder icons at the same vertical positions. Light and dark apply to the whole window, terminal palette included.
+In dark mode a black canvas separates the charcoal sidebar and the slightly lighter terminal panes. Only the focused split pane and the current drop target have highlighted edges. Floating controls use a soft shadow. Each sidebar row shows a folder icon (its color can be set per workspace from the context menu), the name, the activity dot, and where it runs (`mac`, `arch`, …). The sidebar button switches between the full sidebar and a compact rail of colored folder icons at the same vertical positions. Light and dark apply to the whole window, terminal palette included.
 
 The sidebar and terminal card move together with a fixed gap. The terminal viewport stays at its existing size during the transition and receives the final size once the animation ends, avoiding repeated redraws. Tab switches retain the outgoing surface until the selected terminal has rendered, then fade between them.
 
@@ -70,15 +70,23 @@ The 16 ANSI slots are painted by role rather than by name, the same palette as F
 
 ### Panes and agent states are drawn by the app
 
-Terminals run to the bottom of the window. Tabs do not take a row of their own: their chips sit in a notch cut into the bottom-left of the terminal cards, as wide as the chips and no wider, with inner corners rounded and a small flare where the notch meets the card edge. The bottom line a Claude or Codex screen loses to the notch is its status line. Chips follow herdr's tab bar: `+` at the end, drag to reorder, double-click to rename, ⌘1–9 and ⌥⌘←→ to switch. The active chip is a pale pink and moves with a fade; each chip carries the most urgent agent state inside it. The sidebar lists workspaces only.
+In **Settings (⌘,) → 창 배치**, choose **정결** (default) for tabs above the panes or **기존** for tabs in a notch at the bottom left. Both layouts keep the window controls in the upper-left corner. The choice applies to all workspaces and persists across launches. Switching layouts keeps the current tab and its terminal sessions open.
 
-A matching notch at the bottom right shows the agents running in this workspace that no sm pane shows: workers another agent spawned, sessions whose pane was closed. They come from the session layer (`sm ls --ws WS --background`, read every 10 seconds while a window is visible, with states from peer in between). Harness logos overlap, three at most, then `+N`. Hovering opens the list upward from the notch, with who spawned each one; clicking one opens a live preview of it above the notch, with buttons to open it in a pane or a new tab. Only running agents are listed, so a preview never wakes a sleeping one.
+Drag tabs to reorder, double-click to rename, and use ⌘1–9 or ⌥⌘←→ to switch. The active tab has a pale pink background. Each tab shows the most urgent agent state inside it.
 
-A tab can be split into panes (⌘D right, ⇧⌘D down, ⌘[ / ⌘] to move, ⇧⌘↩ to zoom one). Following herdr's `pane_gaps`, panes do not share divider lines: each becomes its own card on the canvas, with the same gap and corner radius as the sidebar card, and the gap between two cards is the resize handle. The focused card's rim is the accent colour; it keeps its rounded rectangle and slips under a notch rather than bending around it. A pane's name floats in a small capsule at its top-right corner instead of taking a header row. Grab the capsule or the card's top edge and drag: the card follows the pointer, the pane under it lights up, and dropping there swaps the two (`sm swap`); dropping elsewhere springs it back. An unsplit tab has no capsule and is drawn as a plain card. Notch widths, swaps and workspace switches share one critically damped spring; with Reduce Motion they cross-fade.
+In both layouts, a notch at the bottom right shows the agents running in this workspace that no sm pane shows: workers another agent spawned, sessions whose pane was closed. They come from the session layer (`sm ls --ws WS --background`, read every 10 seconds while a window is visible, with states from peer in between). Harness logos overlap, three at most, then `+N`. Hovering opens the list upward from the notch, with who spawned each one; clicking one opens a live preview of it above the notch, with buttons to open it in a pane or a new tab. Only running agents are listed, so a preview never wakes a sleeping one.
 
-Agent state comes from `peer --all --json`, read every two seconds while a window is visible. A pane is matched to its agent through the `SM_PANE_ID` its shell receives (peer reports it as `sm:<UUID>`). States are told apart by shape as well as colour: a pink exclamation circle waits on you (permission or question), an amber triangle failed, the existing spinner is working, and a plain dot means it finished after you last looked at that pane. Idle panes show nothing. Workspace and tab rows show the most urgent state inside them, and ⌘J jumps to the next pane waiting on you. "Finished but unseen" is remembered by the app, not by peer, and starts empty on launch.
+Split a tab with ⌘D (right) or ⇧⌘D (below). Use ⌘[ and ⌘] to move focus, ⇧⌘↩ to zoom, and drag the gap between two panes to resize them. A split pane has a small name capsule in its top-right corner. The focused pane’s rim follows its rounded corners under the notch.
 
-Where the session layer keeps a workspace's layout (`~/.smux/state/sm/workspaces/<ws>.json` on the machine the workspace runs on), the window draws that file: its tabs in the bottom-left notch, its split tree of panes, each pane attached to the session it names. The file is the source; the app reads it (FSEvents locally, one `sm-session watch` per visible remote workspace) and changes it only through `sm-session` commands, the same ones an agent uses (`sm split`, `resize`, `focus`, `zoom`, `close`, `tab select`). Clicks and drags show at once and the command follows; a dragged boundary is previewed on screen and written once on release with `--toward`, so only its two neighbours change. A pane whose agent is still in tmux is labelled `tmux` and can be moved into seol (`sm-session migrate`) while the agent is idle.
+- Drag the tab strip’s `+` to a pane edge to place a new terminal. The picker lets you change sides or choose a new tab. Drag the picker's title to another pane to keep the name and options you've entered.
+- Drag a name capsule or a pane’s top edge, or hold ⌥⌘ and drag inside a pane. The source dims and the destination lights up. Drop at an edge to dock, in the centre to swap, on another tab to move there, or on `+` to make a new tab from the split.
+- Press Esc or release outside a valid target to cancel. A normal drag in the terminal still selects text.
+
+Local peer session file events trigger a refresh of `peer --all --json`. Snapshots also cover remote hosts and missed events. After three unchanged reads with a working local watcher, the foreground interval increases from 2 seconds to 4 seconds with remote agents or 8 seconds with only local agents. Slow commands extend that interval. Monitoring pauses when every window is hidden.
+
+A pink exclamation circle marks a permission request or question, an amber triangle marks failure, a spinner indicates work, and a dot means the agent finished since your last visit. Workspace and tab rows show the most urgent state. Use ⌘J to cycle through waiting panes. ⌘K keeps the selected result as live states change.
+
+Where the session layer keeps a workspace's layout (`~/.smux/state/sm/workspaces/<ws>.json` on the machine the workspace runs on), the window draws that file: its tabs, its split tree of panes, each pane attached to the session it names. The file is the source; the app reads it (FSEvents locally, one `sm-session watch` per visible remote workspace) and changes it only through `sm-session` commands, the same ones an agent uses (`sm split`, `resize`, `focus`, `zoom`, `close`, `tab select`). Clicks and drags show at once and the command follows; a dragged boundary is previewed on screen and written once on release with `--toward`, so only its two neighbours change. A pane whose agent is still in tmux is labelled `tmux` and can be moved into seol (`sm-session migrate`) while the agent is idle.
 
 How a pane attaches to its terminal lives in one file, `TerminalAttachment`: a login shell, or `sm-session attach NAME@HOST` for an agent session. The session layer (`sm-session`, a CLI on every machine) starts, keeps, attaches to and revives agent sessions, the work tmux used to do; it picks the local holder or `ssh -t` to the other machine. The `sm` CLI passes `spawn`, `attach`, `resume`, `ls`, `tail`, `stop` and `restore` straight to it, so `sm spawn …` is the same command on every machine.
 
@@ -120,7 +128,9 @@ billing-api@mac  main*: [lead* | review] · workers: [(w1 | w2) / (w3 | w4)]
 
 | Shortcut | Action |
 |---|---|
-| `Command-N` | Open a workspace window |
+| `Command-N` | Open a workspace window (restore the last one if none are open) |
+| `Command-W` | Close the focused pane, or its tab if unsplit. Keep the last tab. Named sessions keep running; closing an unnamed shell asks first. |
+| `Command-Shift-W` / `Command-Shift-T` | Close a window / reopen the last closed window with its sidebar |
 | `Command-Shift-N` | Add a workspace |
 | `Command-T` | Open a tab and pick the agent for it |
 | `Command-D` / `Command-Shift-D` | Split the pane right / down |
@@ -157,11 +167,18 @@ The ssh alias comes from `~/.ssh/config`; a `ProxyCommand` that picks the
 route (VPN or LAN) works transparently, and `ControlMaster` keeps reconnects
 cheap.
 
-An agent pane whose attach ends from outside (the Mac slept, ssh dropped) attaches
-again after 3 seconds, backing off to 30. While it does, the pane keeps the last
-frame it received and drops keystrokes, so nothing typed at the frozen screen
-reaches the agent after the reconnect. Attaching again never starts a stopped
-session by itself.
+A visible agent pane keeps its last frame when its connection drops. The
+first retry starts after 100 ms locally or 250 ms remotely. Repeated failures
+back off to 30 seconds. The pink highlight stays on until the new screen is
+ready. While reconnecting, the pane buffers keystrokes and sends them once
+when the new terminal takes focus. A deliberate stop while viewing a pane
+waits for a key, even after switching tabs.
+
+Hidden agent panes stop rendering. Each window keeps up to eight recent
+healthy connections for 55 minutes in the displayed workspace and 30 minutes
+elsewhere. Other hidden viewers retain the usual 10-minute grace period.
+A broken connection in a hidden tab retries when you return. Parking a
+viewer releases its connection and preserves its last frame.
 
 ### Remote activity
 
@@ -190,6 +207,7 @@ it and waits for the socket.
 ```text
 sm windows                          창 목록
 sm window new                       새 창
+sm window reopen                    마지막으로 닫은 작업 창 복원
 sm window focus|close <win>         창 앞으로/닫기
 sm window appearance <win> <light|dark|system>
 

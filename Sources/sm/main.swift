@@ -11,6 +11,7 @@ Mac app (sm here also draws the layout above; these verbs exist only on the Mac)
   sm show NAME[@HOST]       Put that agent in front of SEOL — its sm pane (keys go to it), or the Fine tab that
                             shows it; nowhere yet → a new tab (run from a Fine tab: a Fine tab under yours).
                             A workspace name selects that workspace instead.
+  sm reveal NAME --sm-only  Require a matching sm pane; never route to Fine or a workspace by name.
                             This is the only command that moves SEOL's focus; layout commands never do.
   sm show | hide | toggle   Show or hide all sm windows (the menu bar icon does the same; the notch stays)
   sm to-fine NAME[@HOST]    Move the pane showing NAME to a Fine tab (the session keeps running). Back: fine move TAB sm
@@ -20,7 +21,7 @@ Mac app (sm here also draws the layout above; these verbs exist only on the Mac)
   sm notch [list] | dismiss ID | open ID | answer ID TEXT | show | hide | status
                             answer: reply to a question as SEOL would from the notch (peer say --from seol)
   sm capture [-w WIN] FILE.png [--rect x,y,w,h]   Picture of an sm window only (never the whole screen)
-  sm windows | sm window new|focus|close WIN
+  sm windows | sm window new|reopen | sm window focus|close WIN
   sm activity · sm perf … · sm ping
   sm app ws|state …         The app's own sidebar commands (rename/select/delete/remote/layout-name, window-states
                             dump). `sm ws`/`sm tab` are the session layer's, as on every machine.
@@ -459,10 +460,29 @@ func recordUsage() {
     guard let data = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys]) else { return }
     let dir = env["SM_STATE"] ?? NSHomeDirectory() + "/.smux/state/sm"
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    // sm_usage.py와 같은 잠금 파일을 쓴다. 로그를 교체해도 잠금은 유지된다.
+    let lock = open(dir + "/usage.lock", O_CREAT | O_RDWR, 0o600)
+    guard lock >= 0 else { return }
+    defer { close(lock) }
+    guard flock(lock, LOCK_EX) == 0 else { return }
     let path = dir + "/usage.jsonl"
-    if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
-    guard let handle = FileHandle(forWritingAtPath: path) else { return }
-    handle.seekToEndOfFile(); handle.write(data + Data("\n".utf8)); try? handle.close()
+    if let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size]) as? NSNumber,
+       size.int64Value > 2 * 1024 * 1024 {
+        guard rename(path, dir + "/usage.1.jsonl") == 0 else { return }
+    }
+    let fd = open(path, O_CREAT | O_RDWR | O_APPEND, 0o600)
+    guard fd >= 0 else { return }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? handle.close() }
+    do {
+        var line = data + Data("\n".utf8)
+        let end = try handle.seekToEnd()
+        if end > 0 {
+            try handle.seek(toOffset: end - 1)
+            if try handle.read(upToCount: 1)?.first != 10 { line.insert(10, at: 0) }
+        }
+        try handle.write(contentsOf: line)
+    } catch { return } // 기록 실패는 명령 결과를 바꾸지 않는다.
 }
 
 atexit { recordUsage() }
@@ -544,6 +564,7 @@ while i < argv.count {
         continue
     case "--json": wantJSON = true
     case "--no-focus": noFocus = true
+    case "--sm-only": flags["sm-only"] = "1"
     case "-w", "--window": i += 1; windowArg = i < argv.count ? argv[i] : nil
     case "--name", "--host", "--model", "--effort", "-n", "--limit", "--rect", "--burst", "--every", "--do",
          "--title", "--state", "--id", "--source", "--workspace":
@@ -572,6 +593,7 @@ do {
     case ("ping", _): command = "ping"
     case ("windows", _): command = "windows.list"
     case ("window", "new"): command = "window.new"
+    case ("window", "reopen"): command = "window.reopen"
     case ("window", "focus"), ("window", "close"):
         command = "window.\(sub!)"; args["window"] = try need(1, "sm window \(sub!) <win>")[0]
     case ("window", "appearance"):
@@ -600,6 +622,7 @@ do {
         command = "session.reveal"
         guard let target = sub else { throw CLIError(message: "usage: sm show NAME[@HOST]") }
         args["target"] = target
+        if flags["sm-only"] != nil { args["smOnly"] = true }
         // An agent's call brings the pane forward inside sm but does not pull SEOL out of the app being used
         // (11/06). SEOL's own terminal (no PEER_NAME) still switches to it.
         if ProcessInfo.processInfo.environment["PEER_NAME"] != nil { args["focus"] = false }
@@ -646,7 +669,7 @@ do {
     var response: [String: Any]
     do {
         response = try send(command, args)
-    } catch let error as CLIError where command == "session.reveal" {
+    } catch let error as CLIError where command == "session.reveal" && args["smOnly"] == nil {
         // "그거 내 화면에 띄워"의 그거가 세션이 아니라 워크스페이스일 수 있다(사이드바 이름·--ws 값).
         guard let target = args["target"] as? String,
               let shown = try? send("ws.select", ["ws": target.split(separator: "@").first.map(String.init) ?? target,

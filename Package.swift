@@ -10,6 +10,11 @@ let terminal: Package.Dependency = FileManager.default.fileExists(atPath: siblin
     ? .package(path: "../GhosttyTerminal")
     : .package(url: "https://github.com/oesoll/GhosttyTerminal.git", from: "0.2.4")
 
+// A standalone clone can still use GhosttyTerminal 0.2.4, without DIRECT.
+let directSettings: [SwiftSetting] = FileManager.default.fileExists(atPath:
+    Context.packageDirectory + "/../GhosttyTerminal/Sources/GhosttyTerminal/DirectPTY.swift")
+    ? [.define("SEOL_DIRECT_INPUT")] : []
+
 let package = Package(
     name: "SpaceManager",
     platforms: [
@@ -22,7 +27,8 @@ let package = Package(
             dependencies: [
                 .product(name: "GhosttyTerminal", package: "GhosttyTerminal")
             ],
-            path: "Sources/SpaceManager"
+            path: "Sources/SpaceManager",
+            swiftSettings: directSettings
         ),
         .executableTarget(
             name: "sm",
@@ -31,7 +37,8 @@ let package = Package(
         .testTarget(
             name: "SpaceManagerTests",
             dependencies: ["SpaceManager"],
-            path: "Tests/SpaceManagerTests"
+            path: "Tests/SpaceManagerTests",
+            swiftSettings: directSettings
         )
     ]
 )

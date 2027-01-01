@@ -53,6 +53,28 @@ final class SessionStateHubTests: XCTestCase {
     }
 
     /// 옛 세션 층(인자 오류, 2)이면 패널마다 감시로 돌아가고, 닿지 않는 기기(ssh 255)는 다시 붙는다.
+    func testHungWatchIsReplacedWithoutStartingAnIndividualWatcher() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("silent-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { SessionStateHub.stopAll(); try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("watch")
+        try """
+        #!/bin/sh
+        if [ ! -e "$0.first" ]; then
+            touch "$0.first"
+            exec cat >/dev/null
+        fi
+        while read line; do case "$line" in +*) echo '{"name":"a","state":"ready"}' ;; esac; done
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let hub = SessionStateHub.shared(host: "isolated", executable: script.path)
+        hub.initialResponseTimeout = 0.6
+        var states = [String]()
+        let id = hub.subscribe("a", onState: { states.append($0) }, onUnsupported: { XCTFail("bad fallback") })
+        XCTAssertTrue(wait(5) { states == ["ready"] })
+        hub.unsubscribe("a", id)
+    }
+
     func testAnOldLayerFallsBackButAnUnreachableHostRetries() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hub-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

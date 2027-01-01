@@ -44,6 +44,10 @@ final class SessionStateHub {
     private var restart: DispatchWorkItem?
     private var watchAttempt = 0
     private var idleStop: DispatchWorkItem?
+    private var silenceCheck: DispatchWorkItem?
+    // State normally replies immediately to +name, then sends a heartbeat every 20s.
+    var initialResponseTimeout: TimeInterval = 10
+    private var firstReplyDue: [String: TimeInterval] = [:]
     private(set) var unsupported = false
 
     private init(host: String, executable: String) {
@@ -64,9 +68,13 @@ final class SessionStateHub {
         if process == nil {
             start()
         } else if first {
-            send("+" + name)
+            request(name)
+            armSilenceCheck()
         } else if let state = last[name] {
-            DispatchQueue.main.async { onState(state) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.last[name] == state, self.subscribers[name]?[id] != nil else { return }
+                onState(state)
+            }
         }
         return id
     }
@@ -76,7 +84,9 @@ final class SessionStateHub {
         guard subscribers[name]?.isEmpty ?? true else { return }
         subscribers[name] = nil
         last[name] = nil
+        firstReplyDue[name] = nil
         send("-" + name)
+        armSilenceCheck()
         if subscribers.isEmpty { scheduleIdleStop() }
     }
 
@@ -113,6 +123,7 @@ final class SessionStateHub {
                     heardAny = true
                     self.watchAttempt = 0
                     rows.forEach { self.deliver(name: $0.0, state: $0.1) }
+                    self.armSilenceCheck()
                 }
             }
         }
@@ -121,8 +132,7 @@ final class SessionStateHub {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.process === process else { return }
-                    self.process = nil
-                    self.input = nil
+                    self.clearStream()
                     guard !self.subscribers.isEmpty else { return }
                     // 줄 하나 없이 인자 오류(2)로 곧 끝났다: 이 기기의 세션 층이 `state -`를 모른다(옛 판).
                     // ssh가 닿지 않은 것(255 — 아치가 잠들었거나 부팅 직후 네트워크가 아직 없다)은 옛 판이 아니다:
@@ -148,7 +158,8 @@ final class SessionStateHub {
         }
         self.process = process
         self.input = input.fileHandleForWriting
-        subscribers.keys.sorted().forEach { send("+" + $0) }
+        subscribers.keys.sorted().forEach(request)
+        armSilenceCheck()
     }
 
     private func retryWatch() {
@@ -161,6 +172,38 @@ final class SessionStateHub {
         watchAttempt += 1
     }
 
+    private func request(_ name: String) {
+        firstReplyDue[name] = ProcessInfo.processInfo.systemUptime + initialResponseTimeout
+        send("+" + name)
+    }
+
+    /// A TCP connection may survive sleep without ever delivering data or exiting.
+    /// Restart only the shared state stream. Healthy viewers remain attached.
+    private func armSilenceCheck() {
+        silenceCheck?.cancel()
+        silenceCheck = nil
+        guard let process, !subscribers.isEmpty else { return }
+        let wait = firstReplyDue.values.min().map { max(0, $0 - ProcessInfo.processInfo.systemUptime) } ?? 45
+        let work = DispatchWorkItem { [weak self, weak process] in
+            guard let self, let process, self.process === process, !self.subscribers.isEmpty else { return }
+            self.clearStream()
+            if process.isRunning { process.terminate() }
+            self.retryWatch()
+        }
+        silenceCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+    }
+
+    private func clearStream() {
+        silenceCheck?.cancel()
+        silenceCheck = nil
+        last.removeAll()
+        firstReplyDue.removeAll()
+        process = nil
+        try? input?.close()
+        input = nil
+    }
+
     private func send(_ line: String) {
         guard let input else { return }
         // 끝난 프로세스에 쓰면 SIGPIPE 대신 오류가 난다(Foundation이 막는다) — 그때는 재시작이 이름을 다시 보낸다.
@@ -169,6 +212,7 @@ final class SessionStateHub {
 
     private func deliver(name: String, state: String) {
         guard let listeners = subscribers[name] else { return }
+        firstReplyDue[name] = nil
         last[name] = state
         listeners.values.forEach { $0.onState(state) }
     }
@@ -189,9 +233,7 @@ final class SessionStateHub {
         restart?.cancel()
         restart = nil
         let process = self.process
-        self.process = nil
-        try? input?.close()   // 표준입력이 닫히면 감시가 스스로 끝난다(원격이면 ssh와 함께)
-        input = nil
+        clearStream()
         if let process, process.isRunning { process.terminate() }
     }
 

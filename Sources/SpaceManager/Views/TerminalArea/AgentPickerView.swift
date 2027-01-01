@@ -2,7 +2,10 @@ import SwiftUI
 
 /// 확정하기 전에는 배치를 쓰지 않는다. 새 자리에서 셸, 하니스, 또는 기존 세션을 연다.
 struct AgentPickerView: View {
+    let drag: PaneDragHandlers?
     let destination: String
+    let placement: TerminalPlacement
+    let onPlacement: (TerminalPlacement) -> Void
     let shellDirectory: String
     let harnessDirectory: String
     @ObservedObject var context: AgentPickerContext
@@ -21,12 +24,16 @@ struct AgentPickerView: View {
     @Namespace private var modeNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(destination: String, shellDirectory: String, harnessDirectory: String,
+    init(drag: PaneDragHandlers? = nil, destination: String, placement: TerminalPlacement, onPlacement: @escaping (TerminalPlacement) -> Void,
+         shellDirectory: String, harnessDirectory: String,
          context: AgentPickerContext, initial: AgentPickerDefaults,
          suggestName: @escaping (AgentEngine) -> String,
          onLaunch: @escaping (LayoutTerminalLaunch) -> Void,
          onCancel: @escaping () -> Void) {
+        self.drag = drag
         self.destination = destination
+        self.placement = placement
+        self.onPlacement = onPlacement
         self.shellDirectory = shellDirectory
         self.harnessDirectory = harnessDirectory
         self.context = context
@@ -55,22 +62,41 @@ struct AgentPickerView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 13) {
             header
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay {
+                    if let drag, !context.isLaunching {
+                        PaneGrab(handlers: drag, onClick: {}, menu: [])
+                            .help("원하는 패널로 끌어 위치 변경")
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if drag != nil {
+                        Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(Chrome.textTertiary))
+                            .allowsHitTesting(false)
+                    }
+                }
+            PlacementRail(selection: placement, choose: onPlacement)
             modeRail
             modeBody
                 .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.3, dampingFraction: 1.0),
                            value: selectedMode)
 
+            // 뒤늦게 도착하는 세션 목록이 ‘열기’를 포인터 아래에서 밀어내지 않게 한다.
+            footer
             if !context.backgroundSessions.isEmpty {
                 backgroundSection
+                    .transition(.opacity)
             }
-
-            footer
         }
-        .padding(24)
-        .frame(maxWidth: 420, alignment: .leading)
+        .disabled(context.isLaunching)
+        .padding(18)
+        .frame(maxWidth: 426, alignment: .leading)
         .onAppear { nameFocused = !showsShell }
+        .onChange(of: model) { _, _ in constrainEffort() }
     }
 
     private var header: some View {
@@ -80,6 +106,8 @@ struct AgentPickerView: View {
                 .tracking(-0.25)
                 .foregroundStyle(Color(Chrome.textPrimary))
             Text(destination)
+                .lineLimit(1)
+                .truncationMode(.middle)
                 .font(.system(size: 12))
                 .foregroundStyle(Color(Chrome.textSecondary))
             HStack(spacing: 5) {
@@ -136,10 +164,6 @@ struct AgentPickerView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color(Chrome.sidebar))
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
-        )
     }
 
     @ViewBuilder
@@ -159,16 +183,14 @@ struct AgentPickerView: View {
                     .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(Color(isSelected ? Chrome.textPrimary : Chrome.textSecondary))
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.87)
             .frame(maxWidth: .infinity)
             .frame(height: 28)
             .background {
                 if isSelected {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color(Chrome.raised))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
-                        )
                         .matchedGeometryEffect(id: "mode-pill", in: modeNamespace)
                 }
             }
@@ -189,10 +211,6 @@ struct AgentPickerView: View {
                         .foregroundStyle(Color(Chrome.textPrimary))
                 }
                 .frame(width: 30, height: 30)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
-                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(abbreviatedPath(shellDirectory))
@@ -206,16 +224,14 @@ struct AgentPickerView: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(14)
-            .background(cardSurface)
-            .overlay(cardRim)
+            .padding(.vertical, 8)
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
         } else {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                 GridRow {
                     FieldLabel("모델")
                     HStack(spacing: 12) {
-                        PlainMenu(title: model?.name ?? "—") {
+                        PlainMenu(title: model?.name ?? "불러오는 중…") {
                             ForEach(models) { option in
                                 Button(option.name) { modelID = option.id; constrainEffort() }
                             }
@@ -247,9 +263,7 @@ struct AgentPickerView: View {
                     .frame(maxWidth: .infinity)
                 }
             }
-            .padding(14)
-            .background(cardSurface)
-            .overlay(cardRim)
+            .padding(.vertical, 8)
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
         }
     }
@@ -303,7 +317,7 @@ struct AgentPickerView: View {
             .disabled(context.isLaunching)
 
             Button(action: open) {
-                Text("열기")
+                Text(placement == .tab ? "새 탭 열기" : "패널 열기")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 16)
@@ -318,16 +332,6 @@ struct AgentPickerView: View {
             .disabled(!canOpen || context.isLaunching)
         }
         .padding(.top, 2)
-    }
-
-    private var cardSurface: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(Color(Chrome.sidebar))
-    }
-
-    private var cardRim: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
     }
 
     private func abbreviatedPath(_ path: String) -> String {
@@ -463,6 +467,8 @@ private struct PlainMenu<Content: View>: View {
         } label: {
             HStack(spacing: 5) {
                 Text(title)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(Color(Chrome.textPrimary))
                 Image(systemName: "chevron.up.chevron.down")
@@ -473,17 +479,13 @@ private struct PlainMenu<Content: View>: View {
             .frame(height: 24)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(isHovering ? Chrome.hover : Chrome.raised))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+                    .fill(Color(isHovering ? Chrome.selection : Chrome.raised))
             )
         }
         .menuStyle(.button)
         .buttonStyle(PressScaleStyle())
         .menuIndicator(.hidden)
-        .fixedSize()
+        .help(title)
         .onHover { isHovering = $0 }
     }
 }

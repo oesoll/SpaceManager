@@ -58,8 +58,7 @@ enum AttentionAnswer {
                     try process.run()
                     let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
                     DispatchQueue.global().asyncAfter(deadline: .now() + 40, execute: timeout)
-                    let data = output.fileHandleForReading.readDataToEndOfFile()
-                    let failure = errors.fileHandleForReading.readDataToEndOfFile()
+                    let (data, failure) = try CommandPipes.read(output: output, errors: errors)
                     process.waitUntilExit()
                     timeout.cancel()
                     guard process.terminationStatus == 0 else {

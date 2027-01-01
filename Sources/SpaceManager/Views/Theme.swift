@@ -6,27 +6,25 @@ extension Color {
     static let reconnectAmber = Color(red: 0.84, green: 0.69, blue: 0.37)
 }
 
-/// 작업 창의 색. 면 셋(바탕·사이드바·작업면)은 고른 명도 간격으로 한 단씩 올라가고,
-/// 카드는 그림자 대신 머리카락 선 하나로 맺는다. 글자 세 단, 선택·호버 두 단이 전부다. 위계는 명도 차이로만 만들고 강조색은 활동 표시에만 쓴다 — 선택까지 색으로
-/// 칠하면 "지금 무언가 돌고 있다"는 신호가 묻힌다. 라이트/다크는 창의 외형을 따라
-/// 풀리는 동적 색이라, 뷰는 외형을 몰라도 된다.
+/// 바탕 → 사이드바 → 작업면을 밝기로 구분한다. 선은 포커스와 놓을 자리에만 쓴다.
 enum Chrome {
     /// 카드 뒤의 창 바탕. 그라데이션 없이 한 색이다.
-    static let canvas = dynamic(dark: 0x0f0f10, light: 0xe8e8e6)
+    static let canvas = dynamic(dark: 0x000000, light: 0xe8e8e6)
     /// 사이드바 카드. 바탕과 작업면 사이의 한 단이라 시선이 터미널에 머문다.
-    static let sidebar = dynamic(dark: 0x171719, light: 0xf5f5f4)
-    /// 상단 막대와 터미널이 함께 쓰는 작업면. 터미널 팔레트의 배경과 같아야 한다.
-    static let pane = dynamic(dark: 0x1e1e1e, light: 0xffffff)
-    /// 면과 면 사이의 1pt 선. 그림자 대신 이것 하나로 구획한다.
+    static let sidebar = dynamic(dark: 0x111113, light: 0xf5f5f4)
+    /// 터미널과 여백이 함께 쓰는 작업면. 터미널 팔레트의 배경과 같아야 한다.
+    static let pane = dynamic(dark: TerminalPalette.darkPaneRGB, light: 0xffffff)
+    /// 목록의 구분선과 입력 필드.
     static let hairline = dynamic(dark: 0x2a2a2d, light: 0xdcdcda)
-    static let selection = dynamic(dark: 0x2a2a2d, light: 0xe6e6e4)
-    static let hover = dynamic(dark: 0x202023, light: 0xececea)
+    static let selection = dynamic(dark: 0x303034, light: 0xe4e4e2)
+    static let hover = dynamic(dark: 0x222225, light: 0xececea)
     /// 작업면 위에 뜨는 패널(활동 목록).
-    static let raised = dynamic(dark: 0x252528, light: 0xffffff)
+    static let editor = dynamic(dark: 0x212226, light: 0xffffff)
+    static let raised = dynamic(dark: 0x303136, light: 0xffffff)
 
     static let textPrimary = dynamic(dark: 0xececee, light: 0x1d1d1f)
     static let textSecondary = dynamic(dark: 0xa3a3a8, light: 0x5c5c61)
-    static let textTertiary = dynamic(dark: 0x6f6f75, light: 0x9b9ba0)
+    static let textTertiary = dynamic(dark: 0x898991, light: 0x9b9ba0)
     /// 활동 점. tmux(테두리·현재 탭·메시지)와 같은 warmPink라 앱과 터미널이 한 강조색을 쓴다.
     /// 라이트는 흰 바탕에서 읽히도록 한 단 짙다.
     static let accent = dynamic(dark: 0xf27380, light: 0xc8485a)

@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// 패널 카드의 테두리. 평소에는 머리카락 선, 포커스된 패널은 옅은 분홍 위로 빛 한 줄기가 천천히 돈다
+/// 패널 카드의 테두리. 포커스된 패널은 옅은 분홍 위로 빛 한 줄기가 천천히 돈다
 /// (SEOL 10/31: "그라데이션으로 색 테두리가 윙윙 돌도록, 몰입이 될 정도로만"). 포커스가 바뀌면
 /// 현재 밝기에서 짧게 페이드한다. 입력 자체는 페이드가 끝날 때까지 기다리지 않는다.
 ///
@@ -11,34 +11,22 @@ import AppKit
 struct PaneRim: View {
     let isFocused: Bool
     var radius: CGFloat = TabPanesView.radius
-    /// 아래 노치에 파낸 자리(카드 좌표). 테두리가 그 윤곽을 따른다.
-    var cuts: CardCuts = .none
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
-            // 머리카락 선은 SwiftUI가 그린다 — 노치 폭이 바뀔 때 카드 클립과 같은 스프링으로 따라가게(AppKit 층은
-            // 애니메이션 중간 값을 받지 못해 툭 바뀌었다). 포커스된 카드에서는 빛에 자리를 내준다.
-            NotchedCardShape(cuts: cuts, radius: radius, inset: 0.5)
-                .stroke(Color(Chrome.hairline), lineWidth: 1)
-                .opacity(isFocused ? 0 : 1)
-                .animation(.easeOut(duration: isFocused ? PaneRimView.fadeIn : PaneRimView.fadeOut), value: isFocused)
-            RimRepresentable(isFocused: isFocused, radius: radius, cuts: cuts, moves: !reduceMotion)
-        }
-        .allowsHitTesting(false)
+        RimRepresentable(isFocused: isFocused, radius: radius, moves: !reduceMotion)
+            .allowsHitTesting(false)
     }
 }
 
 private struct RimRepresentable: NSViewRepresentable {
     let isFocused: Bool
     let radius: CGFloat
-    let cuts: CardCuts
     let moves: Bool
 
     func makeNSView(context: Context) -> PaneRimView {
         let view = PaneRimView()
         view.radius = radius
-        view.cuts = cuts
         view.moves = moves
         view.setFocused(isFocused, animated: false)
         return view
@@ -46,7 +34,6 @@ private struct RimRepresentable: NSViewRepresentable {
 
     func updateNSView(_ view: PaneRimView, context: Context) {
         view.radius = radius
-        view.cuts = cuts
         view.moves = moves
         view.setFocused(isFocused)
     }
@@ -54,11 +41,15 @@ private struct RimRepresentable: NSViewRepresentable {
 
 final class PaneRimView: NSView {
     var radius: CGFloat = 12 { didSet { if radius != oldValue { needsLayout = true } } }
-    var cuts: CardCuts = .none { didSet { if cuts != oldValue { needsLayout = true } } }
-    var moves = true { didSet { if moves != oldValue { refreshSpin() } } }
+    var moves = true {
+        didSet {
+            guard moves != oldValue else { return }
+            observeWindow()
+            refreshSpin()
+        }
+    }
     private(set) var isFocused = false
 
-    private let hairline = CAShapeLayer()
     private let glow = CALayer()
     private let gradient = CAGradientLayer()
     private let ring = CAShapeLayer()
@@ -72,12 +63,7 @@ final class PaneRimView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        // 머리카락 선은 PaneRim(SwiftUI)이 그린다. 이 층은 남겨 두되 그리지 않는다.
-        hairline.isHidden = true
-        layer?.addSublayer(hairline)
         layer?.addSublayer(glow)
-        hairline.fillColor = nil
-        hairline.lineWidth = 1
         glow.addSublayer(gradient)
         glow.mask = ring
         gradient.type = .conic
@@ -89,7 +75,7 @@ final class PaneRimView: NSView {
         // 크기·경로가 바뀔 때 CA가 멋대로 애니메이션하지 않게(창 크기를 바꿀 때 테두리가 늦게 따라온다).
         let still: [String: CAAction] = ["bounds": NSNull(), "position": NSNull(), "path": NSNull(),
                                          "frame": NSNull(), "opacity": NSNull(), "transform": NSNull()]
-        for layer in [hairline, glow, gradient, ring] as [CALayer] { layer.actions = still }
+        for layer in [glow, gradient, ring] as [CALayer] { layer.actions = still }
     }
 
     required init?(coder: NSCoder) { fatalError("not supported") }
@@ -100,35 +86,23 @@ final class PaneRimView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        hairline.frame = bounds
-        hairline.path = outline(inset: 0.5)
         glow.frame = bounds
         // 대각선만큼 큰 정사각형 위에 그라데이션을 깔아, 돌려도 모서리가 비지 않게 한다.
         let side = hypot(bounds.width, bounds.height)
         gradient.bounds = CGRect(x: 0, y: 0, width: side, height: side)
         gradient.position = CGPoint(x: bounds.midX, y: bounds.midY)
         ring.frame = bounds
-        // 포커스 빛은 노치를 따라 꺾지 않는다 — 둥근 사각형 그대로 두고, 노치 자리는 바탕색 면이 위에서 덮는다
-        // (SEOL 11/15: 노치 윤곽을 따라 도는 빛이 이상하다). 머리카락 선만 노치를 따라 카드 윤곽을 맺는다.
+        // 포커스 빛은 둥근 사각형을 따르고 노치 자리는 바탕색 면이 위에서 덮는다.
         ring.path = CGPath(roundedRect: bounds.insetBy(dx: Self.lineWidth / 2, dy: Self.lineWidth / 2),
                            cornerWidth: max(0, radius - Self.lineWidth / 2), cornerHeight: max(0, radius - Self.lineWidth / 2),
                            transform: nil)
         CATransaction.commit()
     }
 
-    /// 카드 윤곽. 윤곽 계산은 아래로 y가 커지는 좌표라, 뒤집히지 않은 이 뷰(아래가 0)에 맞게 뒤집는다.
-    private func outline(inset: CGFloat) -> CGPath {
-        let path = CardOutline.path(in: bounds, cuts: cuts, radius: radius, inset: inset)
-        guard !isFlipped else { return path }
-        var flip = CGAffineTransform(translationX: 0, y: bounds.height).scaledBy(x: 1, y: -1)
-        return path.copy(using: &flip) ?? path
-    }
-
     /// 동적 색은 CALayer에 넘길 때 고정되므로 외형이 바뀔 때마다 다시 푼다.
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            hairline.strokeColor = Chrome.hairline.cgColor
             let accent = Chrome.accent
             // 바탕은 옅은 분홍(예전 테두리보다 한참 낮다), 한 군데만 밝아지는 빛 한 줄기.
             let base = accent.withAlphaComponent(0.32).cgColor
@@ -142,6 +116,7 @@ final class PaneRimView: NSView {
     func setFocused(_ focused: Bool, animated: Bool = true) {
         guard focused != isFocused || glow.opacity != (focused ? 1 : 0) else { return }
         isFocused = focused
+        observeWindow()
         let target: Float = focused ? 1 : 0
         let from = glow.presentation()?.opacity ?? glow.opacity
         glow.removeAnimation(forKey: "fade")
@@ -173,6 +148,7 @@ final class PaneRimView: NSView {
     private func refreshSpin() {
         let running = gradient.animation(forKey: "spin") != nil
         let shouldRun = isFocused && moves && window?.isKeyWindow == true && NSApp.isActive
+            && window?.occlusionState.contains(.visible) == true
         guard running != shouldRun else { return }
         let angle = (gradient.presentation()?.value(forKeyPath: "transform.rotation.z") as? Double)
             ?? (gradient.value(forKeyPath: "transform.rotation.z") as? Double) ?? 0
@@ -195,9 +171,10 @@ final class PaneRimView: NSView {
     private func observeWindow() {
         windowObservers.forEach(NotificationCenter.default.removeObserver)
         windowObservers = []
-        guard let window else { return }
+        guard isFocused, moves, let window else { return }
         let center = NotificationCenter.default
-        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.didChangeOcclusionStateNotification] {
             windowObservers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
                 self?.refreshSpin()
             })

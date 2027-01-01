@@ -1,0 +1,56 @@
+name: SMMobile
+options:
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    CODE_SIGN_STYLE: Automatic
+targets:
+  SMMobile:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - path: ../Sources/SpaceManager/Models/WorkspaceLayout.swift
+        group: Mac
+      - path: ../Sources/SpaceManager/Views/TerminalArea/BottomNotch.swift
+        group: Mac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.seol.sm.mobile
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        SM_MOBILE_HOST: ""
+    info:
+      path: .build/Info.plist
+      properties:
+        CFBundleDisplayName: sm
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDevelopmentRegion: ko
+        SMRemoteHost: $(SM_MOBILE_HOST)
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.seol.sm.mobile.pair
+            CFBundleURLSchemes: [sm-mobile]
+        NSLocalNetworkUsageDescription: 같은 Wi-Fi에서 페어링한 Mac의 sm 화면을 가져옵니다.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight

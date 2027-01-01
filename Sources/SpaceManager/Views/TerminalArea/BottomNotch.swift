@@ -24,6 +24,11 @@ struct BottomNotch: Equatable {
     static let flareRadius: CGFloat = 7
 
     static let none = BottomNotch()
+
+    func contains(_ point: CGPoint, in area: CGRect) -> Bool {
+        point.y >= area.maxY - Self.height &&
+            (point.x < area.minX + left || point.x >= area.maxX - right)
+    }
 }
 
 private struct BottomNotchKey: EnvironmentKey { static let defaultValue = BottomNotch.none }

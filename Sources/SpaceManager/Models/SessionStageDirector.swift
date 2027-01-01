@@ -42,7 +42,12 @@ final class SessionStageDirector {
     private var reconnect: DispatchWorkItem?
     private var reconnectAttempt = 0
     private var isRecovering = false
-    private var recoveryPresentation: Timer?
+    private var provisionalLayer: NSKeyValueObservation?
+    private var presentation: Task<Void, Never>?
+    private var reconnectDeadline: TimeInterval?
+    private var lastReveal: TimeInterval?
+    private var snapshotTimeout: DispatchWorkItem?
+    private var awaitingKey = false
     private var screenRequest: UUID?
     private var screenReader: Process?
     private var watchGeneration = UUID()
@@ -58,7 +63,7 @@ final class SessionStageDirector {
         stage.onReveal = { [weak self] in
             guard let self else { return }
             self.finishColdLaunch()
-            self.reconnectAttempt = 0
+            self.lastReveal = ProcessInfo.processInfo.systemUptime
             self.stage.caption = nil
             if self.isRecovering {
                 self.onLiveChange(self.stage.live)
@@ -94,10 +99,19 @@ final class SessionStageDirector {
     private static let pathQueue = DispatchQueue(label: "sm.attach.environment", qos: .userInitiated)
 
     func setPresented(_ shown: Bool) {
+        guard isPresented != shown else { return }
         isPresented = shown
-        // Keep established sessions for fast switches, not unfinished starts.
-        if !shown, coldLaunch != .finished { park() }
         stage.isShown = shown
+        // Keep a working viewer. A failed connection in a hidden tab must
+        // neither keep retrying nor wake an agent while nobody is looking.
+        if !shown {
+            if coldLaunch != .finished || isRecovering || (stage.isCovered && stage.live != nil) { park() }
+        } else if isActive {
+            reviveIfDead()
+            if !isRecovering, stage.live == nil, state == "ready" || state == "tmux" || state == "waking" {
+                open()
+            }
+        }
     }
 
     private func finishColdLaunch() {
@@ -123,11 +137,11 @@ final class SessionStageDirector {
     func park() {
         guard isActive else { return }
         isActive = false
-        let wasStarting = coldLaunch == .starting
         finishColdLaunch()
         stopWatch()
         finishRecovery()
-        if wasStarting, stage.isCovered {
+        provisionalLayer = nil
+        if stage.isCovered, stage.live != nil {
             // The initial surface may still have a deferred Ghostty launch and
             // no PID to signal. Discard it rather than preserving it as a scene.
             stage.cancelAttach()
@@ -146,6 +160,8 @@ final class SessionStageDirector {
         stopWatch()
         finishRecovery()
         cancelScreenRead()
+        awaitingKey = false
+        provisionalLayer = nil
         stage.clear()
         onLiveChange(nil)
         state = nil
@@ -160,22 +176,27 @@ final class SessionStageDirector {
         if next != previous { cancelScreenRead() }
         // A deliberate stop wins over transport loss, including when there is no
         // candidate yet. A repeated stopped row while waking by key is not a new stop.
-        if next == "gone" && previous == next { return }
-        if next == "gone" || (next == "stopped" && previous != nil && next != previous) {
+        let resting = awaitingKey && (next == "stopped" || next == "asleep")
+        if previous == next && (next == "gone" || resting) { return }
+        if next == "gone" || resting || (next == "stopped" && previous != nil && next != previous) {
             rest(gone: next == "gone")
             return
         }
+        if next == "ready" || next == "tmux" || next == "waking" { awaitingKey = false }
         reviveIfDead()
+        guard isActive else { return }
         if isRecovering {
-            // State heartbeats describe the agent, not the transport. They must
-            // neither bypass backoff nor restart a candidate's presentation timer.
+            // A heartbeat cannot bypass backoff or restart a pending handoff.
+            if next == "waking" { cancelPresentation() }
+            if next == "ready" || next == "tmux" { presentWhenReady() }
             return
         }
         switch next {
         case "ready", "tmux":
             if stage.live == nil { open() }
-            else if stage.isCovered && previous != next { stage.revealWhenQuiet(patience: blankPatience) }
+            else { presentWhenReady() }
         case "waking":
+            cancelPresentation()
             stage.caption = nil
             stage.setLook(.waking)
             if stage.live == nil { open() }
@@ -197,7 +218,9 @@ final class SessionStageDirector {
     }
 
     private func rest(gone: Bool) {
+        awaitingKey = !gone
         finishRecovery()
+        provisionalLayer = nil
         if let live = stage.live { endOnPurpose(live) }
         if stage.isCovered && stage.scene != nil { stage.cancelAttach() }
         else { stage.freeze(look: .dimmed) }
@@ -209,7 +232,8 @@ final class SessionStageDirector {
 
     /// 멈춘 세션의 막 아래에서 키를 눌렀다 — 깨운다(키는 무대가 붙잡았다가 걷힐 때 넘긴다).
     private func wakeByKey() {
-        guard isActive, state != "gone" else { return }
+        guard isActive, isPresented, state != "gone" else { return }
+        awaitingKey = false
         stage.caption = nil
         stage.setLook(.waking)
         if stage.live == nil { open() }
@@ -219,25 +243,23 @@ final class SessionStageDirector {
 
     /// 새 attach를 장면 아래에 깐다. 세션이 쓸 수 있는 상태면 조용해지는 대로 걷는다.
     private func open() {
-        guard isActive, stage.live == nil else { return }
+        guard isActive, isPresented, stage.live == nil, !awaitingKey else { return }
         guard admitColdLaunch({ $0.open() }) else { return }
-        let firstReadyFrame = coldLaunch == .starting && !stage.hasFrame && (state == "ready" || state == "tmux")
         let view = makeSurface()
         stage.attach(view)
-        if view.failedToStart {
-            surfaceExited(view)
-            return
+        // Ghostty replaces NSViewBackingLayer with an IOSurfaceLayer after
+        // sizing. The replacement does not inherit alphaValue or layer opacity.
+        // Keep drawing, but hide both layers until the handoff.
+        provisionalLayer = view.observe(\.layer, options: [.initial, .new]) { _, change in
+            guard let layer = change.newValue ?? nil else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.opacity = 0
+            CATransaction.commit()
         }
-        if isRecovering {
-            watchRecoveryPresentation(of: view)
-            return
-        }
-        onLiveChange(view)
-        if state == "ready" || state == "tmux" {
-            // No old screen to protect on a fresh, already-ready attach. Show the
-            // first nonempty frame; waking/reconnecting still requires quiet.
-            stage.revealWhenQuiet(after: firstReadyFrame ? 0 : 0.2, patience: blankPatience)
-        }
+        if view.failedToStart { surfaceExited(view); return }
+        if !isRecovering { onLiveChange(view) }
+        presentWhenReady()
     }
 
     /// 표면의 자식(attach)이 끝났다.
@@ -245,19 +267,29 @@ final class SessionStageDirector {
         if endedOnPurpose.contains(view) { endedOnPurpose.remove(view); return }
         guard isActive, view === stage.live else { return }
         finishColdLaunch()
+        cancelPresentation()
+        provisionalLayer = nil
+        if !isPresented { park(); return }
         // 밖에서 끊겼다(ssh — 맥이 잠들었거나 연결이 오래 조용했다, 강제 종료). 마지막 화면을 얼리고 깨울 때와
         // 같은 "연결 중" 모습으로 둔 채 다시 붙는다(SEOL 11/01). 세션 층의 attach는 세션이 멈추거나 잠들어도
         // 끝나지 않으므로, 끝났다면 다시 붙는 것이 맞다. 끊긴 동안은 세션 층에 물을 수 없어 이 상태는 앱이 정한다.
-        stage.freeze(look: .waking)
+        if stage.isCovered && stage.scene == nil {
+            stage.cancelAttach()
+            stage.setLook(.waking)
+        } else {
+            stage.freeze(look: .waking)
+        }
         stage.caption = nil // AgentTerminalView presents the transport status in both themes.
         onLiveChange(nil)
-        recoveryPresentation?.invalidate()
-        recoveryPresentation = nil
         if !isRecovering {
             isRecovering = true
             onReconnecting(true)
         }
-        let delay = ReconnectPolicy.delay(attempt: reconnectAttempt, connectedFor: 0)
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if let lastReveal, uptime - lastReveal >= 30 { reconnectAttempt = 0 }
+        lastReveal = nil
+        let delay = reconnectAttempt == 0 && isLocal ? 0.1 :
+            ReconnectPolicy.delay(attempt: reconnectAttempt, connectedFor: 0)
         reconnectAttempt += 1
         scheduleReconnect(after: delay)
     }
@@ -281,15 +313,19 @@ final class SessionStageDirector {
     func systemDidWake() {
         guard isActive else { return }
         reviveIfDead()
-        guard isRecovering, stage.live == nil, reconnect != nil else { return }
-        scheduleReconnect(after: TerminalSession.afterWake)
+        guard isPresented, isRecovering, stage.live == nil, reconnect != nil else { return }
+        scheduleReconnect(after: isLocal ? 0.1 : 0.5)
     }
 
     private func scheduleReconnect(after delay: TimeInterval) {
+        let deadline = ProcessInfo.processInfo.systemUptime + delay
+        if let reconnectDeadline, reconnectDeadline <= deadline { return }
         cancelReconnect()
+        reconnectDeadline = deadline
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.reconnect = nil
+            self.reconnectDeadline = nil
             guard self.isActive, self.isRecovering, self.stage.live == nil else { return }
             self.open()
         }
@@ -300,57 +336,81 @@ final class SessionStageDirector {
     private func cancelReconnect() {
         reconnect?.cancel()
         reconnect = nil
+        reconnectDeadline = nil
     }
 
     private func finishRecovery() {
         cancelReconnect()
-        recoveryPresentation?.invalidate()
-        recoveryPresentation = nil
-        reconnectAttempt = 0
+        cancelPresentation()
         guard isRecovering else { return }
         isRecovering = false
         onReconnecting(false)
     }
 
-    // Local attach may already be reading a key on a blank terminal. A remote state
-    // heartbeat, in contrast, does not prove the separate SSH transport is up.
-    private var blankPatience: TimeInterval {
-        ReconnectPolicy.blankPatience(local: Self.split(target).host == PeerDirectory.shared.localHostName)
+    private var isLocal: Bool { Self.split(target).host == PeerDirectory.shared.localHostName }
+
+    private func cancelPresentation() {
+        presentation?.cancel()
+        presentation = nil
+        stage.live?.cancelPresentation()
+        stage.scene?.layer?.removeAnimation(forKey: "sm.handoff")
     }
 
-    private func watchRecoveryPresentation(of view: GhosttyTerminalView) {
-        let patience = blankPatience
-        let started = ProcessInfo.processInfo.systemUptime
-        var firstOutput: Date?
-        var lastText: String?
-        var lastChange = Date()
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self, weak view] timer in
-            MainActor.assumeIsolated {
-                guard let self, let view, self.stage.live === view else { timer.invalidate(); return }
-                if view.processHasExited || view.failedToStart { self.surfaceExited(view); return }
-                guard self.state != "waking" else { return }
-                let now = Date()
-                let text = view.readText(lastLines: 400)
-                if text != lastText { lastText = text; lastChange = now }
-                let hasOutput = text?.isEmpty == false
-                if hasOutput, firstOutput == nil { firstOutput = now }
-                let settled = hasOutput && (now.timeIntervalSince(lastChange) >= 0.2 ||
-                    firstOutput.map { now.timeIntervalSince($0) >= 0.8 } == true)
-                let waitedForBlank = (self.state == "ready" || self.state == "tmux") &&
-                    ProcessInfo.processInfo.systemUptime - started >= patience
-                guard view.isProcessRunning, settled || waitedForBlank, !view.processHasExited else { return }
-                // Ghostty may focus the replacement to replay buffered keys.
-                // Do not steal focus back if the user has moved to another pane.
-                let window = self.stage.window
-                let previous = window?.firstResponder
-                self.stage.reveal()
-                if let previous, previous !== self.stage, window?.firstResponder === view {
-                    window?.makeFirstResponder(previous)
-                }
+    /// First attach, return from parking and a replacement transport use the same gate.
+    /// A state heartbeat only tells us the agent is ready, not that SSH has painted.
+    private func presentWhenReady() {
+        guard presentation == nil, isPresented, stage.isCovered, let view = stage.live,
+              state == "ready" || state == "tmux" else { return }
+        let previous = stage.scene.flatMap { TerminalFrameGate.Frame.read($0) }
+        presentation = TerminalFrameGate.observe(view, previous: previous,
+            timeout: ReconnectPolicy.blankPatience(local: isLocal)) { [weak self, weak view] result in
+            guard let self, let view, self.stage.live === view else { return }
+            if result == .exited { self.surfaceExited(view); return }
+            self.handoff(view, result: result)
+        }
+    }
+
+    /// A matching grid can switch immediately. With a changed grid, soften the
+    /// outgoing ink while Metal paints, then restore full contrast on the new
+    /// surface. The two text grids are never composited on top of one another.
+    private func handoff(_ view: GhosttyTerminalView, result: TerminalFrameGate.Decision) {
+        let animate = result == .changed && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let from: Float = stage.scene == nil ? 0 : 0.68
+        if animate, let old = stage.scene {
+            Self.fade(old, from: 1, to: from, duration: 0.05)
+        }
+        let reveal = { [weak self, weak view] in
+            guard let self, let view, self.stage.live === view, self.stage.isCovered,
+                  self.isPresented, self.presentation != nil else { return }
+            if view.processHasExited || view.failedToStart { self.surfaceExited(view); return }
+            self.presentation = nil
+            let window = self.stage.window
+            let previous = window?.firstResponder
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.provisionalLayer = nil
+            self.stage.reveal()
+            if animate { Self.fade(view, from: from, to: 1, duration: 0.13) }
+            CATransaction.commit()
+            if let previous, previous !== self.stage, window?.firstResponder === view {
+                window?.makeFirstResponder(previous)
             }
         }
-        recoveryPresentation = timer
-        RunLoop.main.add(timer, forMode: .common)
+        if result == .changed && stage.scene != nil { view.prepareForPresentation(reveal) }
+        else { reveal() }
+    }
+
+    private static func fade(_ view: GhosttyTerminalView, from: Float, to: Float, duration: TimeInterval) {
+        let animation = CABasicAnimation(keyPath: "opacity")
+        animation.fromValue = from
+        animation.toValue = to
+        animation.duration = duration
+        if to < from {
+            animation.isRemovedOnCompletion = false
+            animation.fillMode = .forwards
+        }
+        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        view.layer?.add(animation, forKey: "sm.handoff")
     }
 
     private func endOnPurpose(_ view: GhosttyTerminalView) {
@@ -361,6 +421,8 @@ final class SessionStageDirector {
     // MARK: 마지막 화면
 
     private func cancelScreenRead() {
+        snapshotTimeout?.cancel()
+        snapshotTimeout = nil
         screenRequest = nil
         guard let process = screenReader else { return }
         screenReader = nil
@@ -400,14 +462,23 @@ final class SessionStageDirector {
             return
         }
         screenReader = process
+        // A historical screenshot is optional. A slow screen SSH connection
+        // must not hold the new interactive attachment behind it indefinitely.
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.screenRequest == request, self.isActive else { return }
+            self.cancelScreenRead()
+            then()
+        }
+        snapshotTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: timeout)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let data = output.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.isActive, self.screenRequest == request else { return }
-                    self.screenRequest = nil
                     self.screenReader = nil
+                    self.cancelScreenRead()
                     guard self.stage.live == nil else { return }
                     if process.terminationStatus == 0, !data.isEmpty, !self.stage.hasFrame {
                         self.stage.freeze(replaying: data, look: .dimmed)
@@ -541,6 +612,8 @@ final class SessionStageDirector {
     }
 
     deinit {
+        presentation?.cancel()
+        snapshotTimeout?.cancel()
         let id = launchID
         DispatchQueue.main.async { VisiblePaneStarts.shared.finish(id) }
     }

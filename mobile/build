@@ -1,0 +1,14 @@
+#!/bin/zsh
+set -euo pipefail
+cd "${0:A:h}"
+mkdir -p .build
+if [[ ! -f SMMobile.xcodeproj/project.pbxproj || project.yml -nt SMMobile.xcodeproj/project.pbxproj || App -nt SMMobile.xcodeproj/project.pbxproj || ! -f .build/Info.plist ]]; then xcodegen generate; fi
+# The address is this Mac's own (setup_remote.py --host) and stays out of the source.
+host="${SM_MOBILE_HOST:-$(/usr/bin/python3 -c 'import bridge; print(bridge.remote_host())' 2>/dev/null || true)}"
+args=(-project SMMobile.xcodeproj -scheme SMMobile -derivedDataPath "$PWD/.build/DerivedData" SM_MOBILE_HOST="$host")
+case "${1:-sim}" in
+  sim) args+=(-configuration Debug -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO) ;;
+  device) args+=(-configuration Release -destination 'generic/platform=iOS' DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:?set DEVELOPMENT_TEAM}") ;;
+  *) echo "Usage: ./build [sim|device]" >&2; exit 1 ;;
+esac
+xcodebuild "${args[@]}" -jobs 1 build

@@ -14,12 +14,14 @@ struct PressHoldInteraction: NSViewRepresentable {
     var onHoverChanged: ((Bool) -> Void)? = nil
     let onTap: () -> Void
     var onHold: (() -> Void)? = nil
+    var drag: PaneDragHandlers?
 
     func makeNSView(context: Context) -> PressHoldMouseView {
         PressHoldMouseView()
     }
 
     func updateNSView(_ view: PressHoldMouseView, context: Context) {
+        view.drag = drag
         view.configure(
             isEnabled: isEnabled,
             holdDuration: holdDuration,
@@ -45,9 +47,12 @@ final class PressHoldMouseView: NSView {
     private var onTap: () -> Void = {}
     private var onHold: (() -> Void)?
 
+    var drag: PaneDragHandlers?
+    private var activeDrag: PaneDragHandlers?
+    private let cancellation = PaneDragCancellation()
     private var tracking = false
     private var didTriggerHold = false
-    private var holdCancelledByDrag = false
+    private var pressOrigin = NSPoint.zero
     private var isPressedState = false
     private var isHoldingState = false
     private var graceWork: DispatchWorkItem?
@@ -93,9 +98,9 @@ final class PressHoldMouseView: NSView {
         self.onHoverChanged = onHoverChanged
         self.onTap = onTap
         self.onHold = onHold
-        self.toolTip = toolTip
-        setAccessibilityLabel(accessibilityLabel)
-        setAccessibilityEnabled(isEnabled)
+        if self.toolTip != toolTip { self.toolTip = toolTip }
+        if self.accessibilityLabel() != accessibilityLabel { setAccessibilityLabel(accessibilityLabel) }
+        if self.isAccessibilityEnabled() != isEnabled { setAccessibilityEnabled(isEnabled) }
         if wasEnabled && !isEnabled {
             resetTracking()
         }
@@ -109,10 +114,11 @@ final class PressHoldMouseView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
+        // inVisibleRect follows the view through layout and live resizing.
+        guard trackingArea == nil else { return }
         let area = NSTrackingArea(
             rect: .zero,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .activeAlways, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -141,20 +147,20 @@ final class PressHoldMouseView: NSView {
         cancelTimers()
         tracking = true
         didTriggerHold = false
-        holdCancelledByDrag = false
+        pressOrigin = event.locationInWindow
         setPressed(true)
 
         guard onHold != nil else { return }
 
         let grace = DispatchWorkItem { [weak self] in
-            guard let self, self.tracking, !self.didTriggerHold, !self.holdCancelledByDrag else { return }
+            guard let self, self.tracking, !self.didTriggerHold else { return }
             self.setHolding(true)
         }
         graceWork = grace
         DispatchQueue.main.asyncAfter(deadline: .now() + graceDelay, execute: grace)
 
         let hold = DispatchWorkItem { [weak self] in
-            guard let self, self.tracking, !self.didTriggerHold, !self.holdCancelledByDrag else { return }
+            guard let self, self.tracking, !self.didTriggerHold else { return }
             self.didTriggerHold = true
             self.tracking = false
             self.graceWork?.cancel()
@@ -169,31 +175,37 @@ final class PressHoldMouseView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + holdDuration, execute: hold)
     }
 
+    // The adjacent new-tab button is just 2pt away. Allow hand jitter, not a drag across buttons.
+    private func nearPress(_ event: NSEvent) -> Bool {
+        let point = event.locationInWindow
+        return hypot(point.x - pressOrigin.x, point.y - pressOrigin.y) <= 10
+            && hitBounds.contains(convert(point, from: nil))
+    }
+
     override func mouseDragged(with event: NSEvent) {
-        guard tracking else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        let inside = hitBounds.contains(point)
-        if !inside {
+        guard tracking, activeDrag != nil || !nearPress(event) else { return }
+        guard let drag = activeDrag ?? drag, let point = event.panePoint else { resetTracking(); return }
+        if activeDrag == nil {
             cancelTimers()
-            holdCancelledByDrag = true
+            activeDrag = drag
             setHolding(false)
             setPressed(false)
-        } else {
-            setPressed(true)
+            cancellation.begin(in: window) { [weak self] in self?.resetTracking() }
         }
+        drag.changed(.zero, point)
     }
 
     override func mouseUp(with event: NSEvent) {
-        cancelTimers()
-        guard tracking else { return }
-        tracking = false
-        setHolding(false)
-        setPressed(false)
-        guard !didTriggerHold else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        if hitBounds.contains(point) {
-            onTap()
+        if let drag = activeDrag, let point = event.panePoint {
+            activeDrag = nil
+            resetTracking()
+            drag.changed(.zero, point)
+            drag.ended()
+            return
         }
+        let tap = tracking && !didTriggerHold && nearPress(event)
+        resetTracking()
+        if tap { onTap() }
     }
 
     private func setPressed(_ next: Bool) {
@@ -216,10 +228,12 @@ final class PressHoldMouseView: NSView {
     }
 
     private func resetTracking() {
+        activeDrag?.cancelled()
+        activeDrag = nil
+        cancellation.stop()
         cancelTimers()
         tracking = false
         didTriggerHold = false
-        holdCancelledByDrag = false
         setHolding(false)
         setPressed(false)
     }

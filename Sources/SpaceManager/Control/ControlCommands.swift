@@ -37,12 +37,14 @@ enum ControlCommands {
         case "window.focus":
             let entry = try window(r)
             focus(entry)
+            guard entry.window.isVisible else { throw fail("window did not become visible") }
             return describe(entry)
 
         case "window.close":
             let entry = try window(r)
-            guard let nsWindow = entry.window else { throw fail("window has no NSWindow yet") }
+            let nsWindow = entry.window
             nsWindow.performClose(nil)
+            guard entry.state.hasClosed else { throw fail("window did not close") }
             return ["closed": entry.state.windowStateId.uuidString]
 
         case "window.appearance":
@@ -165,7 +167,7 @@ enum ControlCommands {
             let data = try JSONEncoder.pretty.encode(WorkspaceStorage.shared.windowStates)
             return try JSONSerialization.jsonObject(with: data)
 
-        case "window.new", "window.capture", "perf.frames", "perf.keys", "session.reveal":
+        case "window.new", "window.reopen", "window.capture", "perf.frames", "perf.keys", "session.reveal":
             throw fail("internal: async command reached sync dispatcher")
         default:
             throw fail("unknown command: \(r.command)")
@@ -177,15 +179,21 @@ enum ControlCommands {
         SessionLayer.run(["where", target, "--json"]) { result in
             guard case .success(let data) = result,
                   let found = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let host = found["host"] as? String, let workspace = found["workspace"] as? String,
-                  let pane = found["pane"] as? String else {
+                  let host = found["host"] as? String, let name = found["name"] as? String else {
+                completion(.error("could not locate \(target)")); return
+            }
+            // The session may be on arch but its pane in a Mac workspace. Never trust a stale pane ID alone.
+            let session = RevealTarget(name: name, host: host)
+            let layouts = LayoutDirectory.shared.layouts
+            guard case .sm(let place?) = session.route(ownerWorkspace: found["workspace"] as? String,
+                    ownerPane: found["pane"] as? String, layouts: layouts, fineTab: nil),
+                  let layout = layouts[place.key], let pane = session.pane(in: layout, hint: place.pane) else {
                 completion(.error("\(target) is not shown in any sm pane")); return
             }
-            let key = LayoutDirectory.key(workspace: workspace, host: host)
-            guard let layout = LayoutDirectory.shared.layouts[key],
-                  let entry = liveWindows().first(where: { entry in
-                      entry.state.workspaces.contains { entry.state.layoutKey(for: $0) == key }
-                  }) else { completion(.error("no sm window shows workspace \(key)")); return }
+            let workspace = layout.workspace
+            guard let entry = liveWindows().first(where: { entry in
+                entry.state.workspaces.contains { entry.state.layoutKey(for: $0) == place.key }
+            }) else { completion(.error("no sm window shows workspace \(place.key)")); return }
             entry.state.moveLayoutPaneToFine(pane, in: layout) { failure in
                 if let failure { completion(.error(failure)) }
                 else { completion(.ok(["moved": target, "pane": pane, "workspace": workspace])) }
@@ -246,7 +254,7 @@ enum ControlCommands {
             entry.state.workspaces.first { entry.state.layoutKey(for: $0) == key }.map { (entry, $0) }
         }
         let chosen = holding.first { $0.0.state.selectedWorkspace?.id == $0.1.id }
-            ?? holding.first { $0.0.window?.isKeyWindow == true } ?? holding.first
+            ?? holding.first { $0.0.window.isKeyWindow } ?? holding.first
         guard let (entry, workspace) = chosen else {
             completion(.error("no sm window has workspace \(key) — add it with sm ws add")); return
         }
@@ -272,15 +280,22 @@ enum ControlCommands {
             return true
         }
         switch r.command {
-        case "window.new":
-            openWindow { result in
+        case "window.new", "window.reopen":
+            let id: UUID
+            if r.command == "window.reopen" {
+                guard let last = WorkspaceStorage.shared.closedWindowIDs.last else { throw fail("no closed workspace window") }
+                id = last
+            } else {
+                id = UUID()
+            }
+            openWindow(id: id) { result in
                 completion(result.map { .ok(describe($0)) } ?? .error("window did not appear"))
             }
             return true
 
         case "window.capture":
             let entry = try window(r)
-            guard let nsWindow = entry.window else { throw fail("window has no NSWindow yet") }
+            let nsWindow = entry.window
             var rect: CGRect?
             if let spec = r.string("rect") {
                 let parts = spec.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
@@ -316,6 +331,12 @@ enum ControlCommands {
             // 그 세션을 Fine 탭이 보고 있으면(Fine으로 옮긴 세션, Fine이 띄운 세션) 그 탭을 앞으로 — 세션은 하나라도
             // 보는 앱은 그때그때 하나다. 아니면 sm 패널.
             let wantsFocus = r.bool("focus") ?? true
+            // During handoff the source Fine tab is still open. Routing back to
+            // it would confirm the source instead of creating a destination.
+            if r.bool("smOnly") == true {
+                reveal(target, fineTab: nil, focus: wantsFocus, completion: completion)
+                return true
+            }
             FineControl.tab(showing: target, localHost: PeerDirectory.shared.localHostName) { tab in
                 if let tab {
                     FineControl.request("tab.select", ["tab": tab, "focus": wantsFocus]) { reply in
@@ -333,7 +354,7 @@ enum ControlCommands {
 
         case "perf.keys":
             let entry = try window(r)
-            guard let nsWindow = entry.window else { throw fail("window has no NSWindow yet") }
+            let nsWindow = entry.window
             guard let name = r.string("session") else { throw fail("usage: sm perf keys NAME [-n COUNT]") }
             KeyProbe.run(state: entry.state, window: nsWindow, session: name, count: min(max(r.int("count") ?? 40, 1), 200)) {
                 switch $0 {
@@ -345,7 +366,7 @@ enum ControlCommands {
 
         case "perf.frames":
             let entry = try window(r)
-            guard let nsWindow = entry.window else { throw fail("window has no NSWindow yet") }
+            let nsWindow = entry.window
             let seconds = min(max(Double(r.string("seconds") ?? "3") ?? 3, 0.2), 60)
             let action = try r.string("do").map { try probeAction($0, state: entry.state) }
             var watch: CGRect?
@@ -384,27 +405,25 @@ enum ControlCommands {
         }
     }
 
-    private static func openWindow(completion: @escaping (WindowEntry?) -> Void) {
+    private static func openWindow(id: UUID, completion: @escaping (WindowEntry?) -> Void) {
         guard let open = WindowOpener.open else { completion(nil); return }
-        let before = Set(liveWindows().map { $0.state.windowStateId })
-        let id = UUID()
         open("main", id)
         NSApp.activate(ignoringOtherApps: true)
         var attempts = 0
         func poll() {
-            if let entry = liveWindows().first(where: { $0.state.windowStateId == id || !before.contains($0.state.windowStateId) }) {
+            if let entry = liveWindows().first(where: { $0.state.windowStateId == id }) {
                 completion(entry); return
             }
             attempts += 1
             if attempts > 40 { completion(nil); return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: poll)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { poll() }
         }
         poll()
     }
 
     // MARK: - 대상 해석
 
-    typealias WindowEntry = (state: AppState, window: NSWindow?)
+    typealias WindowEntry = (state: AppState, window: NSWindow)
 
     static func liveWindows() -> [WindowEntry] {
         WorkspaceWindowRegistry.shared.liveEntries()
@@ -418,7 +437,7 @@ enum ControlCommands {
         let entries = liveWindows()
         guard !entries.isEmpty else { throw fail("no windows open") }
         guard let query, !query.isEmpty, query != "front", query != "key" else {
-            return entries.first { $0.window?.isKeyWindow == true } ?? entries.first { $0.window != nil } ?? entries[0]
+            return entries.first { $0.window.isKeyWindow } ?? entries[0]
         }
         if let index = Int(query), entries.indices.contains(index) { return entries[index] }
         if let hit = entries.first(where: { $0.state.windowStateId.uuidString.lowercased().hasPrefix(query.lowercased()) }) { return hit }
@@ -461,10 +480,10 @@ enum ControlCommands {
 
     private static func focus(_ entry: WindowEntry) {
         NSApp.activate(ignoringOtherApps: true)
-        if let window = entry.window {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
-        }
+        let window = entry.window
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
     }
 
     // MARK: - 직렬화
@@ -473,7 +492,7 @@ enum ControlCommands {
         [
             "id": entry.state.windowStateId.uuidString,
             "kind": "workspace",
-            "isKey": entry.window?.isKeyWindow ?? false,
+            "isKey": entry.window.isKeyWindow,
             "appearance": entry.state.preferredAppearance,
             "workspaceCount": entry.state.workspaces.count,
             "selectedWorkspace": entry.state.selectedWorkspace?.name ?? "",

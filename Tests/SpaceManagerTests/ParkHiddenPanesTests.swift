@@ -1,9 +1,6 @@
 import XCTest
 @testable import SpaceManager
 
-/// 보이는 패널만 attach한다(SEOL 11/01, briefs/sleep-wake-ux.md). 가려진 세션 패널은 마지막으로 보인 지
-/// 10분이 지나면 attach를 내린다 — 세션 층은 보는 창이 하나도 없는 워크스페이스만 재우기 때문이다. 바로 내리지
-/// 않는 것은 탭·워크스페이스를 오갈 때 다시 붙느라 늦지 않게.
 final class ParkHiddenPanesTests: XCTestCase {
     func testOnlyHiddenAttachedPanesPastTheGraceArePutDown() {
         let now = Date(timeIntervalSince1970: 10_000)
@@ -30,6 +27,23 @@ final class ParkHiddenPanesTests: XCTestCase {
         terminals.note(displayed: [], now: start.addingTimeInterval(50))              // 창이 가려졌다
         XCTAssertEqual(terminals.lastSeen("ws@mac/a"), start.addingTimeInterval(20))
         XCTAssertEqual(terminals.lastSeen("ws@mac/b"), start.addingTimeInterval(50))
+    }
+
+    func testOnlyRecentHealthyConnectionsGetExtraTime() {
+        let now = Date()
+        let ages = ["ws@mac/current": 54, "ws@mac/old": 56, "away@mac/recent": 29,
+                    "away@mac/old": 31, "ws@mac/dropped": 11]
+        let seen = ages.mapValues { now.addingTimeInterval(-60 * Double($0)) }
+        let attached = Set(ages.keys)
+        let healthy = attached.subtracting(["ws@mac/dropped"])
+        XCTAssertEqual(LayoutTerminals.toPark(attached: attached, displayed: ["ws@mac/visible"],
+            lastDisplayed: seen, now: now, grace: 600, healthy: healthy),
+            ["away@mac/old", "ws@mac/dropped", "ws@mac/old"])
+        let many = Dictionary(uniqueKeysWithValues: (0...LayoutTerminals.recentLimit).map {
+            ("ws@mac/\($0)", now.addingTimeInterval(-700 - Double($0)))
+        })
+        XCTAssertEqual(LayoutTerminals.toPark(attached: Set(many.keys), displayed: [], lastDisplayed: many,
+            now: now, grace: 600, healthy: Set(many.keys)), ["ws@mac/\(LayoutTerminals.recentLimit)"])
     }
 
     func testNothingAttachedNothingToPutDown() {

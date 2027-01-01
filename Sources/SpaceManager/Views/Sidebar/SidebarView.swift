@@ -23,16 +23,6 @@ struct SidebarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
-                Text("워크스페이스")
-                    .font(.system(size: 11, weight: .semibold))
-                    .tracking(0.2)
-                    .foregroundStyle(Color(Chrome.textSecondary))
-                    .lineLimit(1)
-                    .opacity(isCompact ? 0 : 1)
-                    .frame(width: isCompact ? 0 : nil, alignment: .leading)
-                    .clipped()
-                    .accessibilityHidden(isCompact)
-                Spacer(minLength: 0)
                 HStack(spacing: 4) {
                     Button {
                         appState.showNewWorkspaceSheet = true
@@ -59,10 +49,10 @@ struct SidebarView: View {
                 sidebarToggle
                     .padding(.leading, isCompact ? 0 : 4)
             }
-            .frame(height: 24)
-            .padding(.horizontal, isCompact ? (Sidebar.compactWidth - 22) / 2 : 14)
-            .padding(.top, 14)
-            .padding(.bottom, 8)
+            .frame(maxWidth: .infinity, alignment: isCompact ? .center : .trailing)
+            .frame(height: WorkspaceTabStrip.height)
+            .padding(.horizontal, isCompact ? 0 : WindowLayoutStyle.titleInset)
+            .padding(.vertical, ContentView.cardGap)
 
             ScrollView {
                 WorkspaceListView(isCompact: isCompact)

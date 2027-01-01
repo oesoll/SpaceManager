@@ -57,6 +57,28 @@ enum TranscriptJSON {
         try? JSONSerialization.jsonObject(with: line) as? [String: Any]
     }
 
+    /// Decode only the lines the caller actually visits. A window may start or
+    /// end mid-record. As before, skip empty, incomplete and non-object lines.
+    static func objects(in data: Data, newestFirst: Bool = false) -> some Sequence<[String: Any]> {
+        sequence(state: data) { remaining -> [String: Any]? in
+            while !remaining.isEmpty {
+                let line: Data
+                if newestFirst, let separator = remaining.lastIndex(of: 10) {
+                    line = remaining[(separator + 1)...]
+                    remaining = remaining[..<separator]
+                } else if !newestFirst, let separator = remaining.firstIndex(of: 10) {
+                    line = remaining[..<separator]
+                    remaining = remaining[(separator + 1)...]
+                } else {
+                    line = remaining
+                    remaining = Data()
+                }
+                if !line.isEmpty, let decoded = object(line) { return decoded }
+            }
+            return nil
+        }
+    }
+
     /// Split bytes before decoding so a tail starting inside a UTF-8 character
     /// only loses that partial record, rather than the entire read window.
     static func tail(_ file: URL, maxBytes: UInt64 = 131_072) -> Data? {

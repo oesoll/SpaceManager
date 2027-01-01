@@ -5,6 +5,9 @@ import GhosttyTerminal
 /// Terminal view for a single session
 struct AgentTerminalView: View {
     @ObservedObject var session: TerminalSession
+    @Environment(\.paneShown) private var shown
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showReconnectLabel = false
 
     var body: some View {
         if let error = session.startError {
@@ -17,10 +20,11 @@ struct AgentTerminalView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            let indicate = shown && session.isReconnecting && session.stageDirector != nil
             // 재연결 중에도 터미널을 그대로 둔다 — 끊기기 전 마지막 화면 위에 문구만 얹는다.
             SessionTerminalWrapper(session: session)
                 .overlay(alignment: .bottom) {
-                    if session.isReconnecting && session.stageDirector != nil {
+                    if showReconnectLabel {
                         Text("다시 연결하는 중")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.primary)
@@ -29,6 +33,16 @@ struct AgentTerminalView: View {
                             .background(.regularMaterial, in: Capsule())
                             .padding(.bottom, 10)
                             .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+                }
+                .task(id: indicate) {
+                    if indicate {
+                        do { try await Task.sleep(nanoseconds: 450_000_000) } catch { return }
+                    }
+                    guard !Task.isCancelled else { return }
+                    if indicate != showReconnectLabel {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) { showReconnectLabel = indicate }
                     }
                 }
                 .overlay(alignment: .topTrailing) {

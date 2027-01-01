@@ -1,0 +1,4 @@
+#!/bin/zsh
+set -eu
+export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin:$HOME/bin:$HOME/.smux/bin"
+exec /usr/bin/python3 "${0:A:h}/bridge.py" "$@"

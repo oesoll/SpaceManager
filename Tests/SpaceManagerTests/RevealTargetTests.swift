@@ -15,6 +15,15 @@ final class RevealTargetTests: XCTestCase {
                                activeTab: tabs.first?.id, tabs: tabs, panes: panes)
     }
 
+    func testFineReceiptMatchesBothAddressAndHarness() {
+        let row = Data(#"{"id":"9D091AD8-AA39-458F-95C2-8F6D44D7C1D1","smSession":"qa@arch","harness":"codex"}"#.utf8)
+        XCTAssertTrue(FineControl.confirmsTab(row, target: "qa@arch", harness: "codex"))
+        XCTAssertTrue(FineControl.confirmsTab(row, target: "qa@arch", harness: nil))
+        XCTAssertFalse(FineControl.confirmsTab(row, target: "qa", harness: nil))
+        XCTAssertFalse(FineControl.confirmsTab(row, target: "qa@arch", harness: "claude"))
+        XCTAssertFalse(FineControl.confirmsTab(Data("{}".utf8), target: "qa@arch", harness: nil))
+    }
+
     func testHomonymsPreferCrossHostPaneForSMAndFine() {
         let layouts = ["B@mac": layout("B", "mac", ["qa@mac", "QA@arch"])]
         for parent in [nil, "fine-parent"] {

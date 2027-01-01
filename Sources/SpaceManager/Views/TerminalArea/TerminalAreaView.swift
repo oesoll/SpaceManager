@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// 사이드바 오른쪽: 고른 워크스페이스의 탭(패널 카드들)이 창 아래 끝까지 내려오고, 아래 두 노치에 탭 칩과
-/// 화면 밖 에이전트 묶음이 선다(`BottomNotch`). 미리보기는 오른쪽 노치에서 위로 뜬다.
+/// 탭과 터미널의 위치만 바꾼다. 오른쪽 아래 에이전트 노치와 미리보기는 양쪽 배치에서 같다.
 struct TerminalAreaView: View {
+    let style: WindowLayoutStyle
+    let isCompact: Bool
     @EnvironmentObject var appState: AppState
     @ObservedObject private var layouts = LayoutDirectory.shared
     @ObservedObject private var peers = PeerDirectory.shared
@@ -44,54 +45,71 @@ struct TerminalAreaView: View {
     @State private var measured = (left: false, right: false)
 
     var body: some View {
-        GeometryReader { proxy in
+        let agents = shelfAgents
+        let top = style == .top
+        let header = style.tabRowHeight
+        let cuts = top ? BottomNotch(right: notch.right) : notch
+        // 접힌 사이드바보다 넓은 신호등과 탭 사이에 8pt씩 두 칸을 비운다.
+        let leading = top ? (isCompact ? 3 * ContentView.cardGap : 0) : Self.leadingInset
+        return GeometryReader { proxy in
             let size = proxy.size
+            let tabWidth = max(120, size.width - (top ? leading + 60 : notch.right + 160))
             let band = BottomNotch.height + ContentView.cardGap
             ZStack(alignment: .topLeading) {
                 // 카드 바탕·테두리는 TabSurfaceView가 그린다 — 탭을 나누면 카드가 여럿이 된다. 카드는 노치 자리를 파낸다.
                 TabSurfaceView()
-                    .environment(\.bottomNotch, notch)
-                    .frame(width: size.width, height: size.height)
+                    .environment(\.bottomNotch, cuts)
+                    .frame(width: size.width, height: max(0, size.height - header))
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                        appState.layoutInteraction.paneDrag.area = frame
+                    }
+                    .padding(.top, header)
 
                 // 노치 자리를 바탕색으로 한 번 더 덮는다 — 터미널 표면(AppKit)이 클립 밖에 그리거나 그 자리의 클릭을
                 // 받지 않게. 모양 안만 클릭을 받는다.
                 ZStack {
-                    NotchFillShape(side: .left, width: notch.left, below: ContentView.cardGap)
+                    NotchFillShape(side: .left, width: cuts.left, below: ContentView.cardGap)
                     NotchFillShape(side: .right, width: notch.right, below: ContentView.cardGap)
                 }
                 .foregroundStyle(Color(Chrome.canvas))
                 .frame(width: size.width, height: size.height + ContentView.cardGap)
 
-                // 왼쪽 노치: 탭 칩. 오른쪽 노치 몫을 남기고 그보다 길면 옆으로 민다. 워크스페이스가 바뀌면 칩 묶음이
-                // 통째로 바뀐다 — 떠나는 칩은 빨리 흐려지고, 새 칩은 위 화면과 같은 쪽에서 들어온다.
-                ZStack(alignment: .topLeading) {
-                    TabStripBar(layouts: .shared, peers: .shared, interaction: appState.layoutInteraction,
-                                maxWidth: max(120, size.width - notch.right - 160))
-                        .padding(.leading, Self.leadingInset)
-                        .padding(.trailing, Self.trailingInset)
-                        .frame(height: band)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-                            let next = appState.selectedLayout == nil ? 0 : width
-                            guard next != notch.left else { return }
-                            if measured.left || next == 0 {
-                                withAnimation(resize) { notch.left = next }
-                            } else {
-                                notch.left = next
+                // 같은 칩을 옮겨 스크롤 위치와 패널을 끌어 놓을 탭의 좌표를 유지한다.
+                HStack(spacing: 0) {
+                    ZStack(alignment: .topLeading) {
+                        TabStripBar(layouts: .shared, peers: .shared, interaction: appState.layoutInteraction,
+                                    maxWidth: tabWidth)
+                            .padding(.leading, leading)
+                            .padding(.trailing, top ? 0 : Self.trailingInset)
+                            .frame(height: top ? header : band)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .onGeometryChange(for: CGFloat.self) { top ? 0 : $0.size.width } action: { width in
+                                let next = appState.selectedLayout == nil ? 0 : width
+                                guard next != notch.left else { return }
+                                if !top && (measured.left || next == 0) {
+                                    withAnimation(resize) { notch.left = next }
+                                } else {
+                                    notch.left = next
+                                }
+                                measured.left = next > 0
                             }
-                            if next > 0 { measured.left = true }
-                        }
-                        .id(layoutKey ?? "")
-                        .transition(chipsEnter)
+                            .id(layoutKey ?? "")
+                            .transition(chipsEnter)
+                    }
+                    .animation(resize ?? .easeOut(duration: 0.15), value: layoutKey)
+                    if top {
+                        WindowDragSurface()
+                            .frame(minWidth: 48, maxWidth: .infinity)
+                    }
                 }
-                .animation(resize ?? .easeOut(duration: 0.15), value: layoutKey)
-                .offset(y: size.height - BottomNotch.height)
+                .frame(height: top ? header : band)
+                .offset(y: top ? 0 : size.height - BottomNotch.height)
 
                 // 오른쪽 노치: 화면 밖 에이전트 묶음. 없으면 노치도 없다.
                 // 생길 때는 노치가 오른쪽 끝에서 열리며 로고가 따라 나오고, 사라질 때는 로고가 먼저 흐려진 뒤 노치가 닫힌다.
                 ZStack(alignment: .trailing) {
-                    if !shelfAgents.isEmpty {
-                        AgentShelf(agents: shelfAgents) { agent in openPreview(agent) }
+                    if !agents.isEmpty {
+                        AgentShelf(agents: agents) { agent in openPreview(agent) }
                             .fixedSize()
                             .frame(height: band)
                             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
@@ -107,7 +125,7 @@ struct TerminalAreaView: View {
                     }
                 }
                 .frame(width: size.width, height: band, alignment: .trailing)
-                .animation(resize ?? .easeOut(duration: 0.15), value: shelfAgents.isEmpty)
+                .animation(resize ?? .easeOut(duration: 0.15), value: agents.isEmpty)
                 .animation(resize ?? .easeOut(duration: 0.15), value: layoutKey)
                 .offset(y: size.height - BottomNotch.height)
 
@@ -116,7 +134,7 @@ struct TerminalAreaView: View {
                     let width = min(860, max(420, size.width * 0.62))
                     let height = min(600, max(280, size.height * 0.62))
                     AgentPreviewCard(agent: agent, session: session,
-                                     attention: shelfAgents.first { $0.id == agent.id }?.attention ?? agent.attention,
+                                     attention: agents.first { $0.id == agent.id }?.attention ?? agent.attention,
                                      onOpenInPane: { openInPane(agent) },
                                      onOpenInTab: { openInTab(agent) },
                                      onClose: closePreview)
@@ -127,18 +145,29 @@ struct TerminalAreaView: View {
                         .zIndex(5)
                 }
             }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .overlay {
+                PaneDropOverlay(session: appState.layoutInteraction.paneDrag)
+                    .padding(.top, header)
+            }
+            .onPreferenceChange(PaneDropGeometry.self) { appState.layoutInteraction.paneDrag.chips = $0 }
+            .onChange(of: cuts, initial: true) { _, value in appState.layoutInteraction.paneDrag.notch = value }
             .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.32, dampingFraction: 1.0),
                        value: preview.agent?.id)
         }
-        .onChange(of: layoutKey) { _, _ in closePreview() }
+        .onChange(of: style, initial: true) { _, _ in
+            appState.layoutInteraction.windowLayoutChanged(pointer: NSEvent.mouseLocation)
+        }
+        .onChange(of: layoutKey) { _, _ in appState.layoutInteraction.paneDrag.clear(); closePreview() }
         .onChange(of: appState.selectedWorkspace?.id) { _, _ in
             // 다음 전환의 방향을 정할 기준(이번 전환의 칩은 이미 그려졌다).
             DispatchQueue.main.async { lastWorkspaceIndex = workspaceIndex }
         }
         // 미리보던 세션이 패널로 갔거나 끝났으면 미리보기는 할 일이 끝났다.
-        .onChange(of: shelfAgents.map(\.id)) { _, ids in
+        .onChange(of: agents.map(\.id)) { _, ids in
             if let agent = preview.agent, !ids.contains(agent.id) { closePreview() }
         }
+        .focusedSceneObject(preview)
         .onDisappear { preview.close() }
     }
 

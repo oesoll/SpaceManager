@@ -6,15 +6,15 @@ import XCTest
 
 final class WaitingSectionPresentationTests: XCTestCase {
     @MainActor
-    func testPreviewOpensFullQuestionInNativeSheetAndCloses() throws {
+    func testCountOpensFullListThenQuestionAndCloses() throws {
         let window = try host()
         defer { close(window) }
 
         let preview = try checkPreview(in: window)
         try save(preview, as: "preview")
-        try click("QA Atlas", in: window, frame: preview)
-
+        try click("내 차례", in: window, frame: preview)
         let sheet = try attachedSheet(of: window)
+        try click("QA Atlas", in: sheet, frame: checkList(in: sheet))
         let answer = try checkAnswer(in: sheet, for: firstQuestion)
         XCTAssertFalse(try snapshot(window).contains("답 쓰기"), "No inline composer")
         try save(answer, as: "answer-direct")
@@ -56,9 +56,11 @@ final class WaitingSectionPresentationTests: XCTestCase {
         let window = try host(rail: true)
         defer { close(window) }
 
-        let rail = try waitForFrame(in: window, showing: ["5"])
+        // Vision routinely skips a single digit. Hit the rail using its actual layout.
+        let rail = try snapshot(window)
         for entryName in names { XCTAssertFalse(rail.contains(entryName)) }
-        try click("5", in: window, frame: rail)
+        try click(at: CGPoint(x: Sidebar.compactWidth / 2, y: Sidebar.listInset + Sidebar.rowHeight / 2),
+                  in: window, frame: rail)
         let sheet = try attachedSheet(of: window)
         let list = try checkList(in: sheet)
         try click("닫기", in: sheet, frame: list)
@@ -126,12 +128,8 @@ final class WaitingSectionPresentationTests: XCTestCase {
 
     @MainActor
     private func checkPreview(in window: NSWindow) throws -> Frame {
-        let frame = try waitForFrame(in: window, showing: ["내 차례"] + names.prefix(3))
-        for name in names.dropFirst(3) { XCTAssertFalse(frame.contains(name), "Preview shows a fourth or later row") }
-        let baselines = try names.prefix(3).map { name in try XCTUnwrap(frame.box(for: name)).midY }
-        for (upper, lower) in zip(baselines, baselines.dropFirst()) {
-            XCTAssertEqual(upper - lower, 24, accuracy: 2, "Preview rows must each occupy one line")
-        }
+        let frame = try waitForFrame(in: window, showing: ["내 차례", "5"])
+        for name in names { XCTAssertFalse(frame.contains(name)) }
         XCTAssertFalse(frame.contains("답 쓰기"))
         XCTAssertFalse(frame.contains("synthetic"))
         return frame

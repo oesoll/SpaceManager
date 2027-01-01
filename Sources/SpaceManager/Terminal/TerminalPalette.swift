@@ -7,18 +7,20 @@ struct TerminalPalette: Equatable {
     /// 팔레트가 닿지 않는 truecolor(Codex의 문법 강조 등)도 읽히게 터미널이 글자 명도를 보정한다.
     var minimumContrastRatio: Double = 4.5
 
+    static let darkPaneRGB: UInt32 = 0x1b1c1f
+    static let darkPaneHex = String(format: "#%06x", darkPaneRGB)
+
     /// ANSI 16색은 "색 이름"이 아니라 "역할"로 칠한다 — Fine과 같은 팔레트다.
     /// Claude의 `*-ansi` 테마는 본문 강조를 97, 보조 글자를 37, 인라인 코드·링크를 94,
     /// 강조색을 91, 문법 강조를 31/33/34/36으로 낸다(2026-10 실제 캡처). 그래서 37은 회색,
     /// 97은 가장 밝은 글자다. 강조는 glamour처럼 차분한 몇 가지 색만 둔다.
-    /// 배경 #1e1e1e는 기존 워크스페이스 터미널 카드와 같다.
     static let workspaceDark = TerminalPalette(colors: [
-        "background": "#1e1e1e",
+        "background": darkPaneHex,
         // 본문은 glamour 본문색(xterm 252)과 같은 밝기다. 순백에 가까운 글자는 짙은 바탕에서
         // 번져 보여 오래 읽으면 눈이 먼저 지친다. 강조(97)는 그보다 한 단만 밝다.
         "foreground": "#d0d0d2",
         "cursor": "#e0e0e2",
-        "cursorAccent": "#1e1e1e",
+        "cursorAccent": darkPaneHex,
         "selectionBackground": "#3a3f4b",
         "selectionInactiveBackground": "#2e3138",
         "selectionForeground": "#ececee",

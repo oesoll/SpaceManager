@@ -42,4 +42,14 @@ final class FileMetadataCacheTests: XCTestCase {
         cache.endPass()
         XCTAssertEqual(cache.count, 0)
     }
+
+    func testJSONWindowsSkipBadRowsInBothDirections() {
+        var data = Data([0x23, 0x80, 0x0a, 0x0a])
+        data.append(Data("{\"id\":\"첫 줄\"}\r\n[]\n{bad}\n{\"id\":\"end\"}".utf8))
+        let window = data.dropFirst() // nonzero Data.startIndex, no trailing newline
+        XCTAssertEqual(TranscriptJSON.objects(in: window).compactMap { $0["id"] as? String }, ["첫 줄", "end"])
+        XCTAssertEqual(TranscriptJSON.objects(in: window, newestFirst: true).compactMap { $0["id"] as? String }, ["end", "첫 줄"])
+        XCTAssertTrue(Array(TranscriptJSON.objects(in: Data())).isEmpty)
+        XCTAssertTrue(Array(TranscriptJSON.objects(in: Data("\n\n".utf8), newestFirst: true)).isEmpty)
+    }
 }

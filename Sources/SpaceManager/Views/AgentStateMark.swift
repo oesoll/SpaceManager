@@ -32,7 +32,7 @@ struct AgentStateMark: View {
                     .foregroundStyle(Color.reconnectAmber)
                     .transition(change)
             case .working:
-                StateSpinner().frame(width: 11, height: 11)
+                ActivitySpinner().frame(width: 11, height: 11)
                     .transition(change)
             default:
                 EmptyView()
@@ -56,11 +56,6 @@ struct AgentStateMark: View {
     }
 }
 
-/// 사이드바 스피너(`ActivitySpinnerView`)를 그대로 쓴다 — 회전을 CA에 넘겨 메인 스레드가 깨지 않는다.
-private struct StateSpinner: NSViewRepresentable {
-    func makeNSView(context: Context) -> ActivitySpinnerView { ActivitySpinnerView() }
-    func updateNSView(_ nsView: ActivitySpinnerView, context: Context) {}
-}
 
 /// 패널 이름 줄과 툴팁에 쓰는 글. peer 행이 없으면(셸 패널) 이름만 남는다.
 struct PaneBadge: Equatable {

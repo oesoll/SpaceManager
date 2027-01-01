@@ -13,6 +13,7 @@ class WorkspaceStorage: ObservableObject {
     @Published var workspaces: [Workspace] = []
     @Published var windowStates: [WindowState] = []
     private var claimedWindowStateIds: Set<UUID> = []
+    @Published private(set) var closedWindowIDs: [UUID] = []
 
     /// Base directory for storage
     private var storageDirectory: URL {
@@ -192,7 +193,18 @@ class WorkspaceStorage: ObservableObject {
         if deferSelectionSave { scheduleSelectionSave() } else { saveWindowStates() }
     }
 
+    func releaseWindowState(id: UUID) {
+        guard claimedWindowStateIds.remove(id) != nil,
+              let state = windowStates.first(where: { $0.id == id }) else { return }
+        if Self.isDiscardableEmptyWorkspaceState(state) {
+            removeWindowState(id: id)
+        } else {
+            closedWindowIDs.append(id)
+        }
+    }
+
     func removeWindowState(id: UUID) {
+        closedWindowIDs.removeAll { $0 == id }
         claimedWindowStateIds.remove(id)
         windowStates.removeAll { $0.id == id }
         saveWindowStates()
@@ -200,5 +212,6 @@ class WorkspaceStorage: ObservableObject {
 
     private func markClaimed(_ id: UUID) {
         claimedWindowStateIds.insert(id)
+        if closedWindowIDs.contains(id) { closedWindowIDs.removeAll { $0 == id } }
     }
 }

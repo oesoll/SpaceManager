@@ -90,7 +90,7 @@ enum AgentActivitySources {
 
         var cwd: String?
         var sessionID = file.deletingPathExtension().lastPathComponent
-        for object in jsonObjects(in: head) where object["type"] as? String == "session_meta" {
+        for object in TranscriptJSON.objects(in: head) where object["type"] as? String == "session_meta" {
             guard let payload = object["payload"] as? [String: Any] else { continue }
             cwd = payload["cwd"] as? String
             sessionID = (payload["id"] as? String) ?? (payload["session_id"] as? String) ?? sessionID
@@ -100,7 +100,7 @@ enum AgentActivitySources {
 
         var activity: Date?
         var snippet: String?
-        for object in jsonObjects(in: tail).reversed() {
+        for object in TranscriptJSON.objects(in: tail, newestFirst: true) {
             if activity == nil, let raw = object["timestamp"] as? String {
                 activity = TranscriptJSON.timestamp(raw)
             }
@@ -120,7 +120,7 @@ enum AgentActivitySources {
         guard let latest = cache.history.value(for: history, load: {
             guard let data = TranscriptJSON.tail(history, maxBytes: 1_048_576) else { return nil }
             var latest: [String: HistoryEntry] = [:]
-            for object in jsonObjects(in: data) {
+            for object in TranscriptJSON.objects(in: data) {
                 guard let id = object["conversationId"] as? String,
                       let cwd = object["workspace"] as? String,
                       let millis = object["timestamp"] as? NSNumber else { continue }
@@ -182,7 +182,7 @@ enum AgentActivitySources {
                 snippet = messages.reversed().compactMap(geminiUserText).first
             }
         } else {
-            for object in jsonObjects(in: data).reversed() {
+            for object in TranscriptJSON.objects(in: data, newestFirst: true) {
                 if let raw = (object["timestamp"] ?? (object["$set"] as? [String: Any])?["lastUpdated"]) as? String,
                    let parsed = TranscriptJSON.timestamp(raw), parsed > activity { activity = parsed }
                 if snippet == nil { snippet = geminiUserText(object) }
@@ -196,7 +196,7 @@ enum AgentActivitySources {
 
     private static func lastGeminiTranscriptDate(_ file: URL) -> Date? {
         guard let text = TranscriptJSON.tail(file) else { return nil }
-        for object in jsonObjects(in: text).reversed() {
+        for object in TranscriptJSON.objects(in: text, newestFirst: true) {
             if let raw = object["created_at"] as? String, let date = TranscriptJSON.timestamp(raw) { return date }
         }
         return nil
@@ -220,10 +220,6 @@ enum AgentActivitySources {
     private static func cleanSnippet(_ raw: String) -> String {
         String(raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\n", with: " ").prefix(240))
-    }
-
-    private static func jsonObjects(in data: Data) -> [[String: Any]] {
-        data.split(separator: 10).compactMap { TranscriptJSON.object(Data($0)) }
     }
 
     private static func readPrefix(_ file: URL, maxBytes: Int) -> Data? {

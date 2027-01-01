@@ -1,8 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 탭 막대. 탭은 사이드바가 아니라 터미널 아래에서 오간다(SEOL 10/31). 11/15부터 아래 한 줄을 다 쓰지 않고
-/// 칩이 놓인 자리만 터미널 카드에서 파낸 노치 안에 선다(`BottomNotch`).
+/// 정결은 작업면 위에, 기존 배치는 아래 왼쪽 노치 안에 같은 탭 막대를 놓는다.
 ///
 /// herdr의 탭 막대(client/shell/tabs.rs)를 sm의 말로 옮겼다: 한 줄의 칩, 이름 양옆 여백, 칩 사이 한 칸,
 /// 끝에 `+`, 끌어서 순서 바꾸기, 넘치면 옆으로 민다. herdr는 활성 탭을 강조색으로 꽉 채우지만, sm은 분홍을
@@ -18,6 +17,7 @@ struct WorkspaceTabStrip: View {
         var isZoomed = false
         var isPending = false
         var canClose = true
+        var endsShell = false
         /// 이 탭 패널들의 노치 알림 id. 패널이 하나뿐인 탭은 이름표(와 그 ×)가 없어서 칩 메뉴로 지운다.
         var notices: [String] = []
         /// 패널이 하나뿐인 탭을 Fine으로 옮길 수 있는가(이름표 메뉴가 없는 탭).
@@ -32,6 +32,8 @@ struct WorkspaceTabStrip: View {
     var onMoveToFine: ((String) -> Void)?
     let onAddPane: () -> Void
     let onNewPresetTab: () -> Void
+    var onNewTab: (() -> Void)?
+    var addDrag: PaneDragHandlers?
     var isAddingPane = false
     var canAddPane = true
     var canOpenPresetTab = true
@@ -46,7 +48,26 @@ struct WorkspaceTabStrip: View {
     static let height: CGFloat = 24
 
     var body: some View {
-        ScrollViewReader { scroller in
+        HStack(spacing: 4) {
+            tabList
+            // 탭이 넘쳐도 새 자리 버튼은 스크롤 밖에 남겨 둔다.
+            HStack(spacing: 2) {
+                AddTerminalChip(onAddPane: onAddPane,
+                                onNewPresetTab: canOpenPresetTab ? onNewPresetTab : nil,
+                                addDrag: addDrag, isAddingPane: isAddingPane)
+                if let onNewTab {
+                    NewTabChip(picking: items.last?.isPending == true, action: onNewTab)
+                        .paneDropFrame(PaneDropGeometry.newTab)
+                }
+            }
+            .disabled(!canAddPane)
+        }
+        .frame(height: Self.height)
+    }
+
+    private var tabList: some View {
+        let reserved: CGFloat = onNewTab == nil ? 28 : 54
+        return ScrollViewReader { scroller in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
@@ -57,23 +78,21 @@ struct WorkspaceTabStrip: View {
                             TabChip(item: item,
                                     onSelect: { onSelect(item.id) },
                                     onClose: item.canClose ? onClose.map { close in { close(item.id) } } : nil,
-                                    onRename: onRename.map { rename in { rename(item.id, $0) } },
+                                    onRename: item.isPending ? nil : onRename.map { rename in { rename(item.id, $0) } },
                                     onMoveToFine: item.canMoveToFine ? onMoveToFine.map { move in { move(item.id) } } : nil)
+                                .paneDropFrame(item.id)
                                 .id(item.id)
                                 .onDrag {
+                                    if item.isPending { return NSItemProvider() }
                                     dragging = item.id
                                     return NSItemProvider(object: ("sm-tab:" + item.id) as NSString)
                                 }
                                 .onDrop(of: [UTType.text], delegate: ChipDrop(index: index, dragging: $dragging,
                                                                                dropIndex: $dropIndex) { from in
-                                    onMove?(from, index)
+                                    if !item.isPending { onMove?(from, index) }
                                 })
                         }
                     }
-                    AddTerminalChip(onAddPane: onAddPane,
-                                    onNewPresetTab: canOpenPresetTab ? onNewPresetTab : nil,
-                                    isAddingPane: isAddingPane)
-                        .disabled(!canAddPane)
                 }
                 .padding(.horizontal, 2)
                 // 탭이 생기고 닫히고 자리를 바꾸면 이웃 칩이 미끄러져 자리를 내준다(튀지 않는 스프링).
@@ -84,13 +103,37 @@ struct WorkspaceTabStrip: View {
                     }
                 }
             }
-            .frame(width: contentWidth > 0 ? min(contentWidth, maxWidth) : nil)
+            .frame(width: contentWidth > 0 ? min(contentWidth, max(0, maxWidth - reserved)) : nil)
+            .paneDropFrame(PaneDropGeometry.strip)
             .onChange(of: items.first(where: \.isActive)?.id) { _, active in
                 // herdr처럼 활성 탭이 보이게 민다.
-                if let active { withAnimation(.easeInOut(duration: 0.2)) { scroller.scrollTo(active, anchor: .center) } }
+                if let active { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { scroller.scrollTo(active, anchor: .center) } }
             }
         }
         .frame(height: Self.height)
+    }
+}
+
+private struct NewTabChip: View {
+    let picking: Bool
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: picking ? "xmark" : "plus.square.on.square")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color(picking ? Chrome.accent : hovering ? Chrome.textPrimary : Chrome.textTertiary))
+                .frame(width: 24, height: WorkspaceTabStrip.height - 2)
+                .background(Color(picking ? Chrome.accent.withAlphaComponent(0.14) : hovering ? Chrome.hover : .clear),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 && enabled }
+        .accessibilityLabel(picking ? "새 탭 추가 닫기" : "새 탭")
+        .help(picking ? "새 탭 추가 닫기 (Esc)" : "새 탭 (⌘T)")
     }
 }
 
@@ -114,7 +157,8 @@ private struct TabChip: View {
                     .italic(item.isPending)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 10)
+            .padding(.leading, 10)
+            .padding(.trailing, item.isActive && onClose != nil ? 24 : 10)
             .frame(height: WorkspaceTabStrip.height - 2)
             .background {
                 // 활성 면은 렌더 서버에서 페이드한다 — 탭을 바꾸는 순간은 메인 스레드가 새 배치를 그리느라
@@ -128,6 +172,20 @@ private struct TabChip: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // 닫기 영역은 항상 확보해서 포인터가 들어와도 옆 탭의 위치는 바뀌지 않는다.
+        .overlay(alignment: .trailing) {
+            if item.isActive, let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Color(isHovering ? Chrome.textPrimary : Chrome.textTertiary))
+                        .frame(width: 21, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("탭 닫기")
+                .help(item.endsShell ? "탭 닫기 · 셸 종료 확인" : "탭 닫기 · 에이전트는 계속 실행")
+            }
+        }
         .onHover { isHovering = $0 }
         // 한 번 누르면 바로 고른다. 두 번 누르기는 나란히(simultaneous) 받아 첫 클릭을 지연시키지 않는다.
         .simultaneousGesture(TapGesture(count: 2).onEnded { rename() })
@@ -143,8 +201,8 @@ private struct TabChip: View {
                 Button("탭 닫기", action: onClose)
             }
         }
-        .help(onClose != nil ? "\(item.name) · 닫아도 세션은 뒤에서 계속 돈다" : item.name)
-        .accessibilityElement(children: .ignore)
+        .help(onClose != nil && !item.endsShell ? "\(item.name) · 닫아도 세션은 뒤에서 계속 돈다" : item.name)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(item.name)
         .accessibilityValue(item.isActive ? "Selected" : "")
         .accessibilityAddTraits(.isButton)
@@ -168,6 +226,7 @@ private struct TabChip: View {
 private struct AddTerminalChip: View {
     let onAddPane: () -> Void
     let onNewPresetTab: (() -> Void)?
+    var addDrag: PaneDragHandlers?
     var isAddingPane = false
     @State private var isHovering = false
     @State private var isPressed = false
@@ -178,7 +237,7 @@ private struct AddTerminalChip: View {
     private var helpText: String {
         guard isEnabled else { return "프리셋용 탭을 여는 중이거나 편집 중입니다" }
         if isAddingPane { return "패널 추가 닫기" }
-        return onNewPresetTab == nil ? "패널 추가" : "패널 추가 · 길게 누르면 프리셋용 새 탭"
+        return onNewPresetTab == nil ? "패널 추가" : "패널로 끌어 위치 선택 · 길게 누르면 팀 프리셋"
     }
 
     private var fillColor: NSColor {
@@ -232,7 +291,8 @@ private struct AddTerminalChip: View {
                 onHoldingChanged: { isHolding = $0 },
                 onHoverChanged: { isHovering = $0 },
                 onTap: onAddPane,
-                onHold: onNewPresetTab
+                onHold: onNewPresetTab,
+                drag: addDrag
             )
         }
         .help(helpText)

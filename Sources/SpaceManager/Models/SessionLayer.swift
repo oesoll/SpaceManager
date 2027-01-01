@@ -1,4 +1,29 @@
 import Foundation
+import Darwin
+
+/// Read both pipes on the caller's worker. A child writing a full stderr pipe can
+/// otherwise block forever while its parent waits for stdout to close.
+enum CommandPipes {
+    static func read(output: Pipe, errors: Pipe) throws -> (Data, Data) {
+        let streams = [output.fileHandleForReading, errors.fileHandleForReading]
+        var descriptors = streams.map { pollfd(fd: $0.fileDescriptor, events: Int16(POLLIN), revents: 0) }
+        var buffers = [Data(), Data()]
+        while descriptors.contains(where: { $0.fd >= 0 }) {
+            let ready = descriptors.withUnsafeMutableBufferPointer { Darwin.poll($0.baseAddress, nfds_t($0.count), -1) }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            for i in descriptors.indices where descriptors[i].fd >= 0 && descriptors[i].revents != 0 {
+                // POLLHUP may arrive with the last bytes still queued.
+                let bytes = streams[i].availableData
+                if bytes.isEmpty { descriptors[i].fd = -1 }
+                else { buffers[i].append(bytes) }
+            }
+        }
+        return (buffers[0], buffers[1])
+    }
+}
 
 /// sm의 세션 층(`~/.smux/bin/sm-session`)을 부르는 곳. 세션을 띄우고 살려 두고 되살리는 일과
 /// 배치(탭·패널)를 바꾸는 일은 모두 이 명령으로만 한다 — 앱도 에이전트도 같은 길을 쓴다(10/31 계약).
@@ -39,10 +64,16 @@ enum SessionLayer {
         do { try process.run() } catch {
             return .failure(Failure(message: "sm-session 실행 실패: \(error.localizedDescription)"))
         }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        let errorText = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let data: Data, failure: Data
+        do {
+            (data, failure) = try CommandPipes.read(output: out, errors: err)
+        } catch {
+            if process.isRunning { process.terminate() }
+            return .failure(Failure(message: error.localizedDescription))
+        }
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
+            let errorText = String(decoding: failure, as: UTF8.self)
             let line = errorText.split(whereSeparator: \.isNewline).last.map(String.init) ?? "종료 코드 \(process.terminationStatus)"
             return .failure(Failure(message: line))
         }
@@ -132,7 +163,11 @@ enum SessionLayer {
 enum LayoutTerminalLaunch {
     enum Placement {
         case tab
-        case split(beside: String, direction: LayoutNode.Direction)
+        case split(beside: String, side: PaneSide)
+
+        static func split(beside pane: String, direction: LayoutNode.Direction) -> Self {
+            .split(beside: pane, side: direction == .row ? .right : .down)
+        }
     }
 
     case shell
@@ -143,7 +178,7 @@ enum LayoutTerminalLaunch {
         var args: [String]
         switch placement {
         case .tab: args = ["tab", "new", "--focus"]
-        case .split(let pane, let dir): args = ["split", pane, dir == .row ? "--right" : "--down", "--focus"]
+        case .split(let pane, let side): args = ["split", pane, "--" + side.rawValue, "--focus"]
         }
         switch self {
         case .shell:

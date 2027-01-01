@@ -6,6 +6,13 @@ import SwiftUI
 enum WindowOpener {
     static var open: ((_ sceneID: String, _ id: UUID) -> Void)?
 
+    /// ⌘N after the last window closed should bring the user's sidebar back.
+    static func newWindowID() -> UUID {
+        if WorkspaceWindowRegistry.shared.liveEntries().isEmpty,
+           let id = WorkspaceStorage.shared.closedWindowIDs.last { return id }
+        return UUID()
+    }
+
     static func register(_ action: OpenWindowAction) {
         open = { sceneID, id in action(id: sceneID, value: id) }
     }

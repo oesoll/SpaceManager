@@ -132,8 +132,6 @@ private struct AgentShelfList: View {
         }
         .frame(width: 280)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color(Chrome.hairline), lineWidth: 1))
         .shadow(color: .black.opacity(0.22), radius: 18, y: 6)
     }
 }
@@ -251,8 +249,6 @@ struct AgentPreviewCard: View {
         }
         .background(Color(Chrome.pane))
         .clipShape(RoundedRectangle(cornerRadius: ContentView.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: ContentView.cardRadius, style: .continuous)
-            .strokeBorder(Color(Chrome.hairline), lineWidth: 1))
         .shadow(color: .black.opacity(0.28), radius: 24, y: 10)
         .onAppear { session.focusTerminal() }
     }

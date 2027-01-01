@@ -241,7 +241,10 @@ final class RecentActivityScanner: ObservableObject {
         // Unknown/new transcripts get one early discovery. A record that has not
         // written its identity yet is retried by the 30-second reconciliation.
         var foundNewPath = false
-        for path in normalized where trackedByPath[path] == nil && (path.hasSuffix(".jsonl") || path.hasSuffix(".json")) {
+        // The mirror refresh above already covers remote JSON. Scheduling a
+        // local discovery here would walk every archive again after each reset.
+        for path in normalized where !path.hasPrefix(mirrorRoot) && trackedByPath[path] == nil
+            && (path.hasSuffix(".jsonl") || path.hasSuffix(".json")) {
             if unresolvedPaths.insert(path).inserted { foundNewPath = true }
         }
         if foundNewPath { scheduleDiscovery() }
@@ -414,8 +417,7 @@ final class RecentActivityScanner: ObservableObject {
         var cwd: String?
         var snippet: String?
         var lastActivity: Date?
-        for line in data.split(separator: 10).reversed() {
-            guard let obj = TranscriptJSON.object(Data(line)) else { continue }
+        for obj in TranscriptJSON.objects(in: data, newestFirst: true) {
             if cwd == nil, let c = obj["cwd"] as? String { cwd = c }
             if snippet == nil, let text = userText(from: obj) { snippet = String(text.prefix(240)) }
             if lastActivity == nil, let raw = obj["timestamp"] as? String {

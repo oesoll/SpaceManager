@@ -86,7 +86,13 @@ final class PaneCaptureTests: XCTestCase {
         ]), now: now)
 
         // 오른쪽 노치(화면 밖 에이전트)는 세션 층이 없는 격리 홈에서는 비어 있다.
-        let window = try openWindow(CaptureLayout(appState: appState), dark: appearance == "dark")
+        let style = WindowLayoutStyle(rawValue: ProcessInfo.processInfo.environment["SM_CAPTURE_LAYOUT"] ?? "")
+            ?? WindowLayoutStyle.initial
+        let suite = "PaneCapture-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        if style != .top { defaults.set(style.rawValue, forKey: WindowLayoutStyle.preference) }
+        let window = try openWindow(CaptureLayout(appState: appState).defaultAppStorage(defaults), dark: appearance == "dark")
         defer { window.orderOut(nil) }
         LayoutDirectory.shared.reloadLocal()
         RunLoop.main.run(until: Date().addingTimeInterval(1.5))
@@ -113,6 +119,21 @@ final class PaneCaptureTests: XCTestCase {
             .appendingPathComponent(".build/window-capture")
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         try png.write(to: out.appendingPathComponent("layout-\(appearance).png"))
+        if ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"] == "layout" {
+            try checkLayoutSwitch(appState: appState, layout: layout, workspace: workspace,
+                                  window: window, defaults: defaults, initial: style)
+        }
+        if ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"] == "add" {
+            try dragToAdd(appState: appState, window: window, out: out)
+        }
+        if ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"] == "idle" {
+            let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+            appState.layoutInteraction.activeTabOverrides[key] = "t-eng"
+            RunLoop.main.run(until: Date().addingTimeInterval(1))
+            appState.layoutInteraction.activeTabOverrides[key] = "t-main"
+            RunLoop.main.run(until: Date().addingTimeInterval(1))
+            try measureIdle(window)
+        }
         if measureTabs { try measureTabSwitches(appState: appState, window: window, out: out) }
         if ProcessInfo.processInfo.environment["SM_CAPTURE_SCENE"] == "swap" {
             try dragToSwap(appState: appState, layout: layout, window: window, out: out)
@@ -124,6 +145,140 @@ final class PaneCaptureTests: XCTestCase {
             try measureSplitMotion(appState: appState, layout: layout, workspace: workspace, window: window, out: out)
         }
         for session in appState.layoutTerminals.all { session.cleanup(force: true) }
+    }
+
+    @MainActor
+    private func checkLayoutSwitch(appState: AppState, layout: WorkspaceLayout, workspace: Workspace,
+                                   window: NSWindow, defaults: UserDefaults, initial: WindowLayoutStyle) throws {
+        let drag = appState.layoutInteraction.paneDrag
+        let first = try XCTUnwrap(appState.layoutTerminals.session(for: "p-a", in: layout, workspace: workspace).terminalView)
+        let selected = try XCTUnwrap(appState.displayedTab(of: layout)?.id)
+        let focused = appState.focusedLayoutPane
+        let lights = try XCTUnwrap(IntegratedTrafficLightNSView.host(in: window))
+        let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        XCTAssertTrue(window.makeFirstResponder(first))
+        for style in [initial, initial == .top ? .classic : .top, initial] {
+            defaults.set(style.rawValue, forKey: WindowLayoutStyle.preference)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+            let strip = try XCTUnwrap(drag.chips[PaneDropGeometry.strip])
+            XCTAssertTrue(IntegratedTrafficLightNSView.host(in: window) === lights)
+            for type in buttons {
+                let button = try XCTUnwrap(window.standardWindowButton(type))
+                XCTAssertTrue(button.superview === lights)
+                XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
+            }
+            let controls = lights.convert(lights.bounds, to: nil)
+            XCTAssertEqual(controls.minX, 22, accuracy: 1)
+            XCTAssertEqual(window.frame.height - controls.midY, 28, accuracy: 1)
+            XCTAssertEqual(appState.displayedTab(of: layout)?.id, selected)
+            XCTAssertEqual(appState.focusedLayoutPane, focused)
+            XCTAssertTrue(first === appState.layoutTerminals.session(for: "p-a", in: layout, workspace: workspace).terminalView)
+            XCTAssertTrue(window.firstResponder === first)
+            XCTAssertEqual(drag.area.minY, ContentView.cardGap + style.tabRowHeight, accuracy: 1)
+            XCTAssertEqual(drag.area.maxY, try XCTUnwrap(window.contentView).bounds.height - ContentView.cardGap, accuracy: 1)
+            if style == .top {
+                XCTAssertLessThan(strip.maxY, drag.area.minY)
+                XCTAssertEqual(drag.notch.left, 0)
+                XCTAssertGreaterThanOrEqual(strip.minX, controls.maxX + ContentView.cardGap)
+            } else {
+                XCTAssertGreaterThanOrEqual(drag.area.minX, controls.maxX + ContentView.cardGap)
+                XCTAssertGreaterThan(strip.midY, drag.area.maxY - BottomNotch.height)
+                XCTAssertGreaterThan(drag.notch.left, 0)
+            }
+        }
+    }
+
+    // 두 탭을 모두 연 뒤의 뷰와 유휴 CPU 시간. 절대치는 기기와 다른 창의 상태에 따라 달라진다.
+    @MainActor
+    private func measureIdle(_ window: NSWindow) throws {
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(descendants)
+        }
+        let all = descendants(try XCTUnwrap(window.contentView))
+        let monitors = all.compactMap { $0 as? PaneFocusMonitor.MonitorView }
+        let rims = all.compactMap { $0 as? PaneRimView }
+        let spinners = all.compactMap { $0 as? ActivitySpinnerView }
+        let spinning = spinners.filter { $0.layer?.sublayers?.contains { $0.animation(forKey: "spin") != nil } == true }
+        print("FRONT views", all.count, "click monitors", monitors.count, "rims", rims.count,
+              "spinning", spinning.count, "of", spinners.count, "app active", NSApp.isActive)
+        XCTAssertEqual(monitors.count, 1)
+        XCTAssertEqual(rims.count, 3)
+        for _ in 0..<5 {
+            let start = clock()
+            RunLoop.main.run(until: Date().addingTimeInterval(1))
+            print("FRONT idle process CPU ms/s", 1_000 * Double(clock() - start) / Double(CLOCKS_PER_SEC))
+        }
+    }
+
+    @MainActor
+    private func dragToAdd(appState: AppState, window: NSWindow, out: URL) throws {
+        let session = appState.layoutInteraction.paneDrag
+        let content = try XCTUnwrap(window.contentView)
+        let button = try XCTUnwrap(session.chips[PaneDropGeometry.newTab])
+        let start = CGPoint(x: button.minX - 14, y: button.midY)
+        let target = CGPoint(x: session.area.maxX - 200, y: session.area.minY + 32)
+        func send(_ type: NSEvent.EventType, _ point: CGPoint, modifiers: NSEvent.ModifierFlags = []) throws {
+            let y = content.isFlipped ? point.y : content.bounds.height - point.y
+            let location = content.convert(CGPoint(x: point.x, y: y), to: nil)
+            NSApp.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+        }
+        let chip = try XCTUnwrap(session.chips["t-eng"])
+        let dest = CGPoint(x: chip.midX, y: chip.midY)
+        let body = CGPoint(x: session.area.minX + 170, y: session.area.minY + 180)
+        let chord: NSEvent.ModifierFlags = [.command, .option]
+        let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+            location: NSPoint(x: body.x, y: content.bounds.height - body.y), modifierFlags: chord,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1))
+        // AppKit hit-testing checks NSApp.currentEvent, as it does in the real window.
+        NSApp.postEvent(down, atStart: true)
+        NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .leftMouseDown, until: Date(),
+                                                        inMode: .default, dequeue: true)))
+        try send(.leftMouseDragged, dest, modifiers: chord)
+        XCTAssertEqual(session.target, .tab("t-eng"))
+        try NSBitmapImageRep(cgImage: capture(window)).representation(using: .png, properties: [:])?
+            .write(to: out.appendingPathComponent("move-tab.png"))
+        let esc = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+        NSApp.sendEvent(esc)
+        try send(.leftMouseUp, dest)
+        XCTAssertFalse(session.isDragging)
+        XCTAssertNil(appState.layoutInteraction.moveError)
+        try send(.leftMouseDown, start)
+        try send(.leftMouseDragged, target)
+        NSApp.sendEvent(esc)
+        try send(.leftMouseUp, target)
+        XCTAssertFalse(session.isDragging)
+        XCTAssertNil(appState.layoutInteraction.draft)
+        try send(.leftMouseDown, start)
+        try send(.leftMouseDragged, target)
+        XCTAssertEqual(session.target, .split("p-b", .up))
+        XCTAssertNil(appState.layoutInteraction.draft)
+        try NSBitmapImageRep(cgImage: capture(window)).representation(using: .png, properties: [:])?
+            .write(to: out.appendingPathComponent("add-drag.png"))
+        try send(.leftMouseUp, target)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertNil(session.preview)
+        let draft = try XCTUnwrap(appState.layoutInteraction.draft)
+        XCTAssertEqual(draft.beside, "p-b")
+        XCTAssertEqual(draft.placement, .above)
+        try NSBitmapImageRep(cgImage: capture(window)).representation(using: .png, properties: [:])?
+            .write(to: out.appendingPathComponent("add-picker.png"))
+        // Move the same editor to a different neighbour without discarding its context.
+        let title = CGPoint(x: target.x, y: session.area.minY + 41)
+        let before = CGPoint(x: session.area.minX + 30, y: session.area.midY)
+        try send(.leftMouseDown, title)
+        try send(.leftMouseDragged, before)
+        try send(.leftMouseUp, before)
+        let next = try XCTUnwrap(appState.layoutInteraction.draft)
+        XCTAssertTrue(next.context === draft.context)
+        XCTAssertEqual(next.beside, "p-a")
+        XCTAssertEqual(next.placement, .left)
+        appState.cancelLayoutSplit()
     }
 
     /// ⌘D(고르는 상자 자리 열기)와 취소: 카드가 몇 장면에 걸쳐 움직이는지, 메인 스레드가 프레임을 놓치는지,
@@ -206,8 +361,7 @@ final class PaneCaptureTests: XCTestCase {
     @MainActor
     private func dragToSwap(appState: AppState, layout: WorkspaceLayout, window: NSWindow, out: URL) throws {
         let content = try XCTUnwrap(window.contentView)
-        // 영역: 바깥 여백 8 + 사이드바 184 + 간격 8. p-a가 0.55, 오른쪽 열이 0.45(위아래 반씩).
-        let area = CGRect(x: 200, y: 8, width: content.bounds.width - 208, height: content.bounds.height - 16)
+        let area = appState.layoutInteraction.paneDrag.area
         let leftWidth = ((area.width - 8) * 0.55).rounded()
         let right = CGRect(x: area.minX + leftWidth + 8, y: area.minY, width: area.width - leftWidth - 8, height: area.height)
         let grab = CGPoint(x: right.midX - 60, y: right.minY + 3)
@@ -256,7 +410,7 @@ final class PaneCaptureTests: XCTestCase {
     @MainActor
     private func dragToDock(appState: AppState, layout: WorkspaceLayout, window: NSWindow, out: URL) throws {
         let content = try XCTUnwrap(window.contentView)
-        let area = CGRect(x: 200, y: 8, width: content.bounds.width - 208, height: content.bounds.height - 16)
+        let area = appState.layoutInteraction.paneDrag.area
         let leftWidth = ((area.width - 8) * 0.55).rounded()
         let left = CGRect(x: area.minX, y: area.minY, width: leftWidth, height: area.height)
         let right = CGRect(x: area.minX + leftWidth + 8, y: area.minY, width: area.width - leftWidth - 8, height: area.height)
@@ -313,8 +467,8 @@ final class PaneCaptureTests: XCTestCase {
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         window.contentView = NSHostingView(rootView: root)
         NSApp.setActivationPolicy(.accessory)
-        window.level = .floating
-        window.orderFrontRegardless()
+        WindowSurfacePolicy.updateWindowControls(window)
+        window.orderBack(nil)
         RunLoop.main.run(until: Date().addingTimeInterval(2.0))
         return window
     }
@@ -335,30 +489,17 @@ private final class CaptureWindow: NSWindow {
     override var canBecomeKey: Bool { true }
 }
 
-/// ContentView의 작업 창 배치와 같다(단색 바탕, 사이드바 카드 184, 터미널 카드, 8 간격, 12 라운딩).
+/// 실제 창과 같은 레이아웃을 띄운다.
 private struct CaptureLayout: View {
     @ObservedObject var appState: AppState
     @StateObject private var terminalLayout = TerminalLayoutTransition()
-    @State private var compact = false
+    @State private var compact = ProcessInfo.processInfo.environment["SM_CAPTURE_COMPACT"] == "1"
 
     var body: some View {
-        HStack(spacing: 8) {
-            SidebarView(isCompact: $compact)
-                .frame(width: Sidebar.workspaceWidth)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(rim)
-            TerminalAreaView()
-        }
-        .padding(8)
-        .background(Color(Chrome.canvas))
-        .ignoresSafeArea(.container, edges: .top)
-        .environmentObject(appState)
-        .environmentObject(terminalLayout)
-        .preferredColorScheme(appState.preferredAppearance == "light" ? .light : .dark)
-    }
-
-    private var rim: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+        WorkspaceSurface(isCompact: $compact)
+            .ignoresSafeArea(.container, edges: .top)
+            .environmentObject(appState)
+            .environmentObject(terminalLayout)
+            .preferredColorScheme(appState.preferredAppearance == "light" ? .light : .dark)
     }
 }

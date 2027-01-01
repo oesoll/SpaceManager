@@ -75,7 +75,7 @@ final class PreeditCommitTests: XCTestCase {
             for row in rows where (row["t"] as? Double ?? 0) >= committedAt && (row["t"] as? Double ?? 0) <= committedAt + 150 {
                 let t = row["t"] as? Double ?? 0
                 let rgb = row["rgb"] as? [Double] ?? [0, 0, 0]
-                let isBlank = (rgb[1] - 0x1e) * Double(rect.width * rect.height) < shown / 4
+                let isBlank = (rgb[1] - 0x1c) * Double(rect.width * rect.height) < shown / 4
                 if let previous = last, isBlank { blank += t - previous }
                 last = isBlank ? t : nil
             }
@@ -83,7 +83,7 @@ final class PreeditCommitTests: XCTestCase {
             if blank > 0 {
                 let times = rows.compactMap { row -> String? in
                     let rgb = row["rgb"] as? [Double] ?? [0, 0, 0]
-                    return (rgb[1] - 0x1e) * Double(rect.width * rect.height) < shown / 4 ? String(format: "%.0f", row["t"] as? Double ?? 0) : nil
+                    return (rgb[1] - 0x1c) * Double(rect.width * rect.height) < shown / 4 ? String(format: "%.0f", row["t"] as? Double ?? 0) : nil
                 }
                 print("blank at ms:", times.prefix(20).joined(separator: ","))
             }
@@ -97,6 +97,6 @@ final class PreeditCommitTests: XCTestCase {
     private static func ink(_ number: Int, _ rect: CGRect) -> Double? {
         guard let image = WindowProbe.image(windowNumber: number, screenRect: rect) else { return nil }
         let mean = WindowProbe.meanColor(image)
-        return max(0, mean[1] - 0x1e) * Double(rect.width * rect.height)
+        return max(0, mean[1] - 0x1c) * Double(rect.width * rect.height)
     }
 }

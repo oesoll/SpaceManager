@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import Foundation
 
 /// peer가 보고하는 에이전트의 상태. 계약(10/31 cld-claude-7)상 값은 이 일곱이 전부다.
@@ -131,11 +132,37 @@ struct PeerListing: Decodable {
     }
 }
 
-/// 맥·아치·누크의 에이전트 목록. `peer --all --json`을 창이 보일 때만 읽는다. 모든 창이 같은 목록을 보므로 하나만 돈다.
-///
-/// 한 번에 CPU 0.3초쯤 들고 아치로 ssh도 하나 연다. 그래서 sm이 앞에 있을 때만 2초, 뒤에 보이기만 할 때는 6초마다
-/// 읽고, 한 번이 오래 걸리면(재부팅 직후처럼 맥이 버거울 때) 걸린 시간의 다섯 배를 쉰다 — 고정 2초였을 때는 부하가
-/// 클수록 더 자주 겹쳐 돌았다(11/16 load 150). 폴링이다: peer에 변화 스트림이 생기면 `refresh` 호출부만 바꾼다.
+/// Terminal tabs read the specific rows they display. A status-only update does not
+/// invalidate the other tabs or walk the full list for each pane.
+@Observable
+private final class PanePeerIndex {
+    struct Key: Hashable { let host: String; let name: String }
+    @Observable final class Slot {
+        var agent: PeerAgent
+        init(_ agent: PeerAgent) { self.agent = agent }
+    }
+    var rows: [Key: Slot] = [:]
+    var notices: [AttentionItem] = []
+
+    func update(_ agents: [PeerAgent]) {
+        var present = Set<Key>()
+        for agent in agents {
+            let key = Key(host: agent.host, name: agent.name)
+            let first = present.insert(key).inserted
+            if let slot = rows[key] {
+                // A stopped session can have the same name as its live replacement.
+                if !first && slot.agent.state != .gone { continue }
+                if slot.agent != agent { slot.agent = agent }
+            } else {
+                rows[key] = Slot(agent)
+            }
+        }
+        for key in rows.keys where !present.contains(key) { rows[key] = nil }
+    }
+}
+
+/// Local session files signal changes. Periodic peer snapshots still cover remote
+/// hosts, liveness and missed filesystem notifications. All windows share one reader.
 final class PeerDirectory: ObservableObject {
     static let shared = PeerDirectory()
 
@@ -144,11 +171,34 @@ final class PeerDirectory: ObservableObject {
     /// 노치의 알림 중 SEOL이 손댈 것. 노치가 바뀌면 NotchOwner가 바로 넣어 준다.
     @Published private(set) var notices: [AttentionItem] = []
 
+    private let paneIndex = PanePeerIndex()
+    private let sessionWatcher = DirectoryWatcher()
+    private var quietReads = 0
+    private var changePending = false
+    private var nextAllowedRead = Date.distantPast
+
+    func paneAgent(name: String, host: String) -> PeerAgent? {
+        paneIndex.rows[.init(host: host, name: name)]?.agent
+    }
+
+    static var localSessionPath: String {
+        let env = ProcessInfo.processInfo.environment
+        let state = env["XDG_STATE_HOME"] ?? NSHomeDirectory() + "/.local/state"
+        return (env["PEER_STATE"] ?? state + "/peer") + "/sessions"
+    }
+
     static let interval: TimeInterval = 2
     static let backgroundInterval: TimeInterval = 6
     /// 다음 읽기까지 쉬는 시간: sm이 앞이면 2초, 아니면 6초, 그리고 지난 한 번이 걸린 시간의 다섯 배 중 긴 것.
     static func delay(active: Bool, lastRun: TimeInterval) -> TimeInterval {
         max(active ? interval : backgroundInterval, lastRun * 5)
+    }
+
+    static func snapshotDelay(active: Bool, lastRun: TimeInterval, quietReads: Int,
+                              watching: Bool, remote: Bool) -> TimeInterval {
+        let base = delay(active: active, lastRun: lastRun)
+        guard watching && quietReads >= 3 else { return base }
+        return max(base, active ? (remote ? 4 : 8) : 12)
     }
 
     private let command: [String]
@@ -168,6 +218,12 @@ final class PeerDirectory: ObservableObject {
     init(command: [String] = PeerDirectory.defaultCommand, localHost: String = PeerDirectory.readLocalHost()) {
         self.command = command
         self.localHost = localHost
+        sessionWatcher.onPathsChange = { [weak self] paths, rescan in
+            guard let self, self.visible, rescan || paths.contains(where: { $0.hasSuffix(".json") }) else { return }
+            if rescan { self.sessionWatcher.start(path: Self.localSessionPath) }
+            self.changePending = true
+            if !self.inFlight { self.scheduleRead(after: self.nextAllowedRead.timeIntervalSinceNow) }
+        }
         // sm을 앞으로 가져오면 뒤에 있던 동안의 6초를 기다리지 않고 바로 한 번 읽는다.
         activation = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification,
                                                             object: nil, queue: .main) { [weak self] _ in
@@ -177,6 +233,11 @@ final class PeerDirectory: ObservableObject {
     }
 
     private var activation: NSObjectProtocol?
+
+    deinit {
+        if let activation { NotificationCenter.default.removeObserver(activation) }
+        timer?.invalidate()
+    }
 
     static var defaultCommand: [String] {
         [NSHomeDirectory() + "/.smux/bin/peer", "--all", "--json"]
@@ -229,14 +290,28 @@ final class PeerDirectory: ObservableObject {
         self.visible = visible
         timer?.invalidate()
         timer = nil
-        guard visible else { return }
+        guard visible else {
+            sessionWatcher.stop()
+            changePending = false
+            return
+        }
+        quietReads = 0
+        if command == Self.defaultCommand { sessionWatcher.start(path: Self.localSessionPath) }
         refresh()
+    }
+
+    private func scheduleRead(after delay: TimeInterval) {
+        timer?.invalidate()
+        let wait = max(0, delay)
+        timer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in self?.refresh() }
+        timer?.tolerance = min(0.5, wait * 0.15)
     }
 
     /// 지금 한 번 읽고, 다 읽은 뒤에 다음 번을 잡는다(겹쳐 돌지 않는다).
     func refresh() {
         guard !inFlight else { return }
         inFlight = true
+        changePending = false
         timer?.invalidate()
         timer = nil
         let command = command
@@ -247,13 +322,25 @@ final class PeerDirectory: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.inFlight = false
-                if let listing { self.apply(listing) }
-                guard self.visible else { return }
-                let wait = Self.delay(active: NSApp?.isActive ?? false, lastRun: took)
-                self.timer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
-                    self?.refresh()
+                if let listing {
+                    self.quietReads = listing.peers == self.agents && listing.unreachable.isEmpty ? self.quietReads + 1 : 0
+                    self.apply(listing)
+                } else {
+                    self.quietReads = 0
                 }
-                self.timer?.tolerance = wait * 0.2
+                guard self.visible else { return }
+                if !self.sessionWatcher.isWatching && self.command == Self.defaultCommand {
+                    self.sessionWatcher.start(path: Self.localSessionPath)
+                }
+                // Bursts during a read get one trailing update, respecting slow SSH backoff.
+                let active = NSApp?.isActive ?? false
+                // A busy session directory must not launch peer more often than the old timer.
+                let floor = Self.delay(active: active, lastRun: took)
+                self.nextAllowedRead = Date().addingTimeInterval(floor)
+                let wait = Self.snapshotDelay(active: active, lastRun: took, quietReads: self.quietReads,
+                                              watching: self.sessionWatcher.isWatching,
+                                              remote: self.agents.contains { $0.host != self.localHost })
+                self.scheduleRead(after: self.changePending ? floor : wait)
             }
         }
     }
@@ -268,25 +355,30 @@ final class PeerDirectory: ObservableObject {
                 .map { row -> PeerAgent in var row = row; row.isStale = true; return row }
             rows += kept
         }
-        if rows != agents { agents = rows }
+        if rows != agents {
+            paneIndex.update(rows)
+            agents = rows
+            reconcileEpisodes()
+        }
         if listing.unreachable != unreachable { unreachable = listing.unreachable }
-        reconcileEpisodes()
     }
 
     func applyNotch(_ items: [AttentionItem]) {
         let next = items.filter(\.state.needsAttention)
-        if next != notices { notices = next }
+        guard next != notices else { return }
+        paneIndex.notices = next
+        notices = next
         reconcileEpisodes()
     }
 
     /// 이 에이전트를 가리키는 노치 알림(여럿이면 가장 최근 것).
     func notice(for agent: PeerAgent) -> AttentionItem? {
-        notices.filter { $0.refers(to: agent, localHost: localHost) }.max { $0.updatedAt < $1.updatedAt }
+        paneIndex.notices.filter { $0.refers(to: agent, localHost: localHost) }.max { $0.updatedAt < $1.updatedAt }
     }
 
     /// 에이전트가 없는 패널(셸, Quick)이 올린 터미널 알림(TerminalSession.terminalNoticeKey).
     func terminalNotice(for session: TerminalSession) -> AttentionItem? {
-        notices.first { $0.key == session.terminalNoticeKey }
+        paneIndex.notices.first { $0.key == session.terminalNoticeKey }
     }
 
     func attention(of agent: PeerAgent) -> AgentAttention {

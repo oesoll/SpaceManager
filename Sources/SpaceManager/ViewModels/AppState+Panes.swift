@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 /// 패널을 나누는 방향(⌘D 오른쪽, ⇧⌘D 아래).
 enum PaneAxis: String, Codable {
@@ -47,25 +47,47 @@ extension AppState {
     }
 
     func cyclePane(forward: Bool) {
-        guard let layout = selectedLayout, let ids = displayedTab(of: layout)?.root.paneIDs, ids.count > 1,
+        guard layoutInteraction.draft == nil, let layout = selectedLayout, let ids = displayedTab(of: layout)?.root.paneIDs, ids.count > 1,
               let current = focusedLayoutPane, let index = ids.firstIndex(of: current) else { return }
         focusLayoutPane(ids[(index + (forward ? 1 : ids.count - 1)) % ids.count], in: layout)
     }
 
     func toggleZoomPane() {
-        guard let layout = selectedLayout, let pane = focusedLayoutPane else { return }
+        guard layoutInteraction.draft == nil, let layout = selectedLayout, let pane = focusedLayoutPane else { return }
         zoomLayoutPane(pane, in: layout)
     }
 
+    /// Resolve against the displayed tab, not the last selection acknowledged by the host.
+    func focusedClose(in layout: WorkspaceLayout) -> LayoutClose? {
+        guard !hasClosed, !showQuickSwitcher, !showNewWorkspaceSheet, !showAddProjectSheet,
+              layoutInteraction.draft == nil, !layoutInteraction.isOpeningPresetTab,
+              let tab = displayedTab(of: layout) else { return nil }
+        let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+        guard layoutInteraction.pendingLayoutPreset != .init(workspaceKey: key, tabID: tab.id) else { return nil }
+        let ids = tab.root.paneIDs
+        if ids.count == 1 { return layout.tabs.count > 1 ? .tab(tab.id) : nil }
+        guard let pane = tab.zoom ?? layoutInteraction.focusOverrides[key] ?? tab.focus,
+              ids.contains(pane), layout.panes[pane] != nil else { return nil }
+        return .pane(pane)
+    }
+
     func closeFocusedPane() {
-        guard let layout = selectedLayout, let pane = focusedLayoutPane, hasMultiplePanes else { return }
-        closeLayoutPane(pane, in: layout)
+        if let draft = layoutInteraction.draft {
+            if !draft.context.isLaunching { cancelLayoutSplit() }
+            return
+        }
+        guard let layout = selectedLayout, let action = focusedClose(in: layout) else {
+            NSSound.beep()
+            return
+        }
+        requestLayoutClose(action, in: layout)
     }
 
     /// SEOL을 기다리는 다음 패널로 간다(막힘 > 오류, 같은 급이면 오래 기다린 순).
     func focusNextWaitingPane(directory: PeerDirectory = .shared) {
-        guard let layout = selectedLayout, let workspace = selectedWorkspace else { return }
-        focusNextWaitingLayoutPane(layout, workspace: workspace, directory: directory)
+        guard let layout = selectedLayout, layoutInteraction.draft == nil,
+              let pane = Self.nextWaitingPane(in: layout, after: focusedLayoutPane, directory: directory) else { return }
+        focusLayoutPane(pane, in: layout)
     }
 
     /// 워크스페이스 행의 상태 — 그 배치의 패널 에이전트 중 가장 급한 것 하나.

@@ -19,8 +19,12 @@ final class VisiblePaneLaunchTests: XCTestCase {
         events="${0%/*}/launch-events"
         case "$1" in
         state) while read -r line; do case "$line" in
+          +sleepy) printf '{"name":"sleepy","state":"asleep"}\\n'
+            while [ ! -s "$events" ]; do sleep .02; done
+            printf '{"name":"sleepy","state":"ready"}\\n';;
           +*) printf '{"name":"%s","state":"ready"}\\n' "${line#+}";;
           esac; done ;;
+        screen) exec sleep 15 ;;
         attach) echo "+$2" >> "$events"
           case "$2" in held*) exec cat ;; esac
           sleep .35; echo "-$2" >> "$events"
@@ -35,6 +39,20 @@ final class VisiblePaneLaunchTests: XCTestCase {
         }
         _ = NSApplication.shared
         try run(events)
+    }
+
+    func testSilentViewersReleaseCapacityForOtherPanesWithoutBeingRestarted() {
+        let starts = VisiblePaneStarts(setupTimeout: 0.3)
+        var opened: [Int] = []
+        let ids = (0..<7).map { _ in UUID() }
+        defer { ids.forEach { starts.finish($0) } }
+        for (i, id) in ids.enumerated() {
+            starts.enqueue(id, host: i == 6 ? "other" : "slow") { opened.append(i) }
+        }
+        starts.finish(ids[5])
+        let deadline = Date().addingTimeInterval(3)
+        while opened.count < 6, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        XCTAssertEqual(opened, [0, 1, 2, 3, 6, 4])
     }
 
     func testColdPaneAttachmentsOverlapWithoutLaunchingAnUnboundedBurst() throws {
@@ -92,6 +110,65 @@ final class VisiblePaneLaunchTests: XCTestCase {
     /// on tab switches without depending on which desktop is active during CI.
     private final class PresentedWindow: NSWindow {
         override var occlusionState: OcclusionState { [.visible] }
+    }
+
+    func testSlowLastScreenDoesNotBlockOpeningAnInteractivePane() throws {
+        try withBackend { events in
+            let window = PresentedWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 190),
+                                         styleMask: [.titled], backing: .buffered, defer: false)
+            let session = TerminalSession(name: "sleepy", workingDirectory: NSHomeDirectory(),
+                                          attachment: .agent(name: "sleepy", host: "mock", agent: nil))
+            defer { session.cleanup() }
+            let director = try XCTUnwrap(session.stageDirector)
+            let stage = director.stage
+            stage.frame = try XCTUnwrap(window.contentView).bounds
+            window.contentView?.addSubview(stage)
+            director.begin()
+            let deadline = Date().addingTimeInterval(6)
+            while stage.isCovered, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            XCTAssertFalse(stage.isCovered)
+            XCTAssertTrue(stage.live?.readText(lastLines: 5)?.contains("ready: sleepy") == true)
+            XCTAssertEqual(try String(contentsOf: events, encoding: .utf8).filter { $0 == "+" }.count, 1)
+            withExtendedLifetime(window) {}
+        }
+    }
+
+    func testHiddenDisconnectWaitsUntilPresentationAndPreservesTheOldFrame() throws {
+        try withBackend { events in
+            let window = PresentedWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 190),
+                                         styleMask: [.titled], backing: .buffered, defer: false)
+            let session = TerminalSession(name: "hidden", workingDirectory: NSHomeDirectory(),
+                                         attachment: .agent(name: "hidden", host: "mock", agent: nil))
+            defer { session.cleanup() }
+            let director = try XCTUnwrap(session.stageDirector)
+            let host = TerminalHostView(frame: try XCTUnwrap(window.contentView).bounds)
+            window.contentView = host
+            host.showStage(director.stage)
+            func wait(_ condition: () -> Bool) -> Bool {
+                let deadline = Date().addingTimeInterval(6)
+                while !condition(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+                return condition()
+            }
+            host.present(director, shown: true)
+            XCTAssertTrue(wait { director.stage.live != nil && !director.stage.isCovered })
+            let first = try XCTUnwrap(director.stage.live)
+            let pid = try XCTUnwrap(first.foregroundProcessIdentifier)
+            host.present(director, shown: false)
+            XCTAssertTrue(session.canKeepWarm)
+            kill(pid, SIGKILL)
+            XCTAssertTrue(wait { first.processHasExited })
+            director.apply("ready")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            XCTAssertFalse(director.isActive)
+            XCTAssertFalse(session.isReconnecting)
+            XCTAssertTrue(director.stage.scene === first)
+            XCTAssertEqual(try String(contentsOf: events, encoding: .utf8).filter { $0 == "+" }.count, 1)
+            host.present(director, shown: true)
+            XCTAssertTrue(wait { director.stage.live != nil && !director.stage.isCovered })
+            XCTAssertFalse(director.stage.live === first)
+            XCTAssertEqual(try String(contentsOf: events, encoding: .utf8).filter { $0 == "+" }.count, 2)
+            withExtendedLifetime(window) {}
+        }
     }
 
     func testSwitchDropsColdBacklogAndKeepsTheNewTabsFocusAndLiveSurface() throws {

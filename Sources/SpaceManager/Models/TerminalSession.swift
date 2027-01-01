@@ -11,7 +11,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     @Published var isRunning: Bool = false
     @Published var startError: String?
     /// 세션 패널의 attach가 끊겨 다시 붙는 중. 새 연결이 붙을 때까지 유지된다 —
-    /// ssh 접속(프록시 경유 수 초) 동안에도 화면은 끊기기 전 그대로 두고 배지만 띄운다.
+    /// 마지막 화면을 유지하고 연결이 길어질 때만 상태를 표시한다.
     @Published private(set) var isReconnecting = false
     var workingDirectory: String
     /// ssh 호스트 별칭. 셸 패널이면 그 기기의 셸이다(세션 패널은 세션 층이 기기를 고른다).
@@ -50,7 +50,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             director.stage.theme = palette.ghosttyTheme
             director.onLiveChange = { [weak self] view in
                 guard let self else { return }
-                self.objectWillChange.send()
+                guard self.terminalView !== view || self.isRunning != (view != nil) else { return }
                 self.terminalView = view
                 self.isRunning = view != nil
             }
@@ -80,6 +80,12 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     /// 세션 층에 보는 창으로 잡혀 있는가(attach 표면이 있거나, 무대가 상태를 듣고 있다).
     var holdsAttach: Bool { terminalView != nil || stageIsActive }
 
+    var canKeepWarm: Bool {
+        guard let view = terminalView, !isReconnecting, view.isProcessRunning, !view.processHasExited else { return false }
+        guard let director = stageDirectorStorage else { return true }
+        return MainActor.assumeIsolated { director.isActive && !director.stage.isCovered }
+    }
+
     /// 오래 가려진 패널의 attach를 내린다(LayoutTerminals.parkHidden). 무대가 맡은 패널은 마지막 화면을 장면으로
     /// 남겨 다시 보일 때 그 아래에서 다시 붙고, 아니면 터미널을 닫는다.
     func park() {
@@ -94,7 +100,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     private var reconnectAttempt = 0
     /// 재연결 중 새로 띄운 표면. 붙었다고 볼 때까지 화면에는 끊기기 전 표면을 그대로 둔다.
     private var pendingView: GhosttyTerminalView?
-    private var pendingTimer: Timer?
+    private var pendingFrame: Task<Void, Never>?
 
     init(id: UUID = UUID(), name: String, workingDirectory: String, remoteHost: String? = nil,
          attachment: TerminalAttachment = .shell) {
@@ -122,11 +128,19 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         cancelReconnectTimer()
         let startDir = FileManager.default.fileExists(atPath: workingDirectory)
             ? workingDirectory : NSHomeDirectory()
-        let launch = Self.ghosttyLaunch(
+        var launch = Self.ghosttyLaunch(
             arguments: launchArguments(startDirectory: startDir, noScreen: noScreen),
             environment: launchEnvironment(),
             workingDirectory: startDir,
             shell: noScreen ? "/bin/sh" : ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
+        #if SEOL_DIRECT_INPUT
+        // Only a staged, already running local agent. Pane shells, remote hosts,
+        // and wake-by-key need the command's lifecycle/exit semantics.
+        if noScreen, case .agent(let name, let host, _) = attachment,
+           MainActor.assumeIsolated({ host == PeerDirectory.shared.localHostName && stageDirectorStorage?.state == "ready" }) {
+            launch.localSession = name
+        }
+        #endif
         let hint = sizeHint.flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil }
         let view = GhosttyTerminalView(launch: launch, theme: palette.ghosttyTheme, startWhenSized: true, initialSize: hint)
         view.translatesAutoresizingMaskIntoConstraints = false
@@ -139,8 +153,13 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         // The stage and reconnect timer own publication of candidates. A hidden
         // replacement failing to start must not replace the frozen pane with an error.
         if stageDirectorStorage == nil, !isReconnecting {
-            startError = view.failedToStart ? "터미널을 시작하지 못했습니다 (libghostty 표면 생성 실패)" : nil
-            isRunning = !view.failedToStart
+            // makeNSView 도중 상태를 발행하면 생성 중인 트리를 다시 갱신한다. 교체·종료된 표면은 건너뛴다.
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view, self.started, self.terminalView === view,
+                      !self.isReconnecting, self.stageDirectorStorage == nil else { return }
+                if view.failedToStart { self.startError = "터미널을 시작하지 못했습니다 (libghostty 표면 생성 실패)" }
+                if self.isRunning != view.isProcessRunning { self.isRunning = view.isProcessRunning }
+            }
         }
         return view
     }
@@ -175,6 +194,8 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         var env = base
         // 사용자 셸의 PATH — 앱이 Finder로 떠도 패널 안에서 ccv·sm-session 같은 사용자 명령을 찾는다.
         env["PATH"] = UserShellEnvironment.path
+        // Fine과 같이 부모(에이전트의 명령 실행기)가 로그용으로 켠 무색 모드를 새 PTY에 넘기지 않는다.
+        env.removeValue(forKey: "NO_COLOR")
         // peer가 이 터미널의 에이전트를 sm 패널(`sm:<UUID>`)로 찾는 고리.
         env["SM_PANE_ID"] = layoutPane?.id ?? id.uuidString
         if let workspace = layoutPane?.workspace { env["SM_WORKSPACE"] = workspace }
@@ -210,31 +231,42 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         if let view = terminalView, view.isProcessRunning, !view.processHasExited { return }
         cancelReconnectTimer()
         startError = nil
-        let view = makeTerminal(sizeHint: terminalView?.frame.size)
+        // While a legacy host is detached its frame can be zero. A candidate
+        // waiting off-window for a size would never create a surface.
+        var size = terminalView?.frame.size
+        if isReconnecting, (size?.width ?? 0) <= 0 || (size?.height ?? 0) <= 0 {
+            if let old = terminalView, let grid = old.gridSize, grid.columns > 0, grid.rows > 0 {
+                size = NSSize(width: CGFloat(grid.columns) * old.cellSize.width,
+                              height: CGFloat(grid.rows) * old.cellSize.height)
+            } else {
+                size = NSSize(width: 800, height: 600) // Ghostty's initial size before layout
+            }
+        }
+        let view = makeTerminal(sizeHint: size)
         guard isReconnecting else {
             replaceTerminal(with: view)
             return
         }
-        // 재연결: 새 표면은 화면 밖에서 접속한다. 끊기기 전 화면을 덮지 않다가, 접속이
-        // 버티면 바꿔 단다. 한계: "붙었다"를 출력이 아니라 생존 시간으로 판정한다 — 원격이
-        // 접속 직후 끊기는 일이 잦으면 holder 메시지(2단계)의 HELLO 응답으로 바꾼다.
+        // A shell with output should not wait the full blank-shell allowance.
         pendingView = view
-        pendingTimer?.invalidate()
-        pendingTimer = Timer.scheduledTimer(withTimeInterval: Self.connectedAfter, repeats: false) { [weak self, weak view] _ in
-            guard let self, let view, self.pendingView === view else { return }
-            if !view.isProcessRunning || view.processHasExited {
-                self.surfaceExited(view, code: 255, connectedFor: 0)
-                return
+        pendingFrame?.cancel()
+        pendingFrame = MainActor.assumeIsolated {
+            TerminalFrameGate.observe(view, previous: terminalView.flatMap { TerminalFrameGate.Frame.read($0) },
+                                      timeout: Self.connectedAfter) { [weak self, weak view] result in
+                guard let self, let view, self.pendingView === view else { return }
+                if result == .exited || view.processHasExited {
+                    self.surfaceExited(view, code: 255, connectedFor: 0)
+                    return
+                }
+                self.pendingFrame = nil
+                self.pendingView = nil
+                self.replaceTerminal(with: view)
+                self.isRunning = true
+                self.connectionResumed()
             }
-            self.pendingTimer = nil
-            self.pendingView = nil
-            self.replaceTerminal(with: view)
-            self.isRunning = true
-            self.connectionResumed()
         }
     }
 
-    /// The legacy renderer hands off to a surviving candidate after this interval.
     static let connectedAfter: TimeInterval = 1.5
 
     private func replaceTerminal(with view: GhosttyTerminalView) {
@@ -268,8 +300,8 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         guard view === pendingView || view === terminalView else { return }
         let code = recordedExit(or: reported)
         if view === pendingView {
-            pendingTimer?.invalidate()
-            pendingTimer = nil
+            pendingFrame?.cancel()
+            pendingFrame = nil
             pendingView = nil
             view.terminate()
             handleExit(exitCode: code == 0 ? 255 : code, connectedFor: connectedFor)
@@ -333,7 +365,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                 self.surfaceExited(view, code: 255, connectedFor: 0)
             }
             guard let self, self.isReconnecting, self.pendingView == nil else { return }
-            self.reconnectAttempt = 0
+            if let timer = self.reconnectTimer, timer.fireDate.timeIntervalSinceNow <= Self.afterWake { return }
             self.cancelReconnectTimer()
             self.reconnectTimer = Timer.scheduledTimer(withTimeInterval: Self.afterWake, repeats: false) { [weak self] _ in
                 self?.restartIfDead()
@@ -396,7 +428,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         fields["message"] = "이어서 진행하고 있어요."
         MainActor.assumeIsolated { NotchOwner.shared.post(fields) }
     }
-    static let afterWake: TimeInterval = 3
+    static let afterWake: TimeInterval = 0.5
 
     /// 새 연결이 원격 화면을 보내기 시작했다 — 배지를 내리고 입력을 다시 받는다.
     func connectionResumed() {
@@ -449,7 +481,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         cancelReconnectTimer()
         isReconnecting = false
         try? FileManager.default.removeItem(atPath: exitStatusPath)
-        pendingTimer?.invalidate()
+        pendingFrame?.cancel()
         pendingView?.terminate()
         pendingView = nil
         terminalView?.terminate()
@@ -461,7 +493,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         if let noticeInputMonitor { NSEvent.removeMonitor(noticeInputMonitor) }
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         reconnectTimer?.invalidate()
-        pendingTimer?.invalidate()
+        pendingFrame?.cancel()
         try? FileManager.default.removeItem(atPath: exitStatusPath)
     }
 
@@ -470,15 +502,9 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     }
 }
 
-/// A pane showing a session-layer session (`sm-session attach NAME@HOST`) is attached again whenever its
-/// attach ends, whatever the code. The attach itself no longer ends when the session stops or sleeps: it
-/// keeps the last screen and waits for a key in that pane (11/01). So an attach that ended
-/// was cut from outside — ssh dropped while the Mac slept, the process was killed when SEOL shut sessions
-/// down for quota — and the pane would otherwise stay dead. Attaching again never starts the session by
-/// itself, so this cannot spend quota. A closed pane is not retried (cleanup stops it first).
-/// Retries back off while a host sleeps.
+/// A visible pane retries transport failures. Explicit stops wait for a key.
 enum ReconnectPolicy {
-    static func blankPatience(local: Bool) -> TimeInterval { local ? 1.5 : 30 }
+    static func blankPatience(local: Bool) -> TimeInterval { local ? 0.65 : 30 }
 
     // The state channel gates all panes on a host. Retry a transient loss
     // promptly, but keep the old three-second cadence on a sustained outage.

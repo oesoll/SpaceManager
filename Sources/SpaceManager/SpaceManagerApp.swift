@@ -34,11 +34,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            NSApp.windows.first?.makeKeyAndOrderFront(nil)
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        return true
+        // Notch panels also count as visible windows. Only restore workspace scenes.
+        StatusBarToggle.shared.show()
+        return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -71,12 +69,18 @@ struct SpaceManagerApp: App {
         .commands {
             AppCommands()
         }
+
+        Settings {
+            WindowLayoutSettings()
+        }
     }
 }
 
 /// 메뉴 커맨드 — FocusedObject로 "활성 창"의 AppState에 바인딩된다
 struct AppCommands: Commands {
     @FocusedObject private var appState: AppState?
+    @FocusedObject private var preview: AgentPreview?
+    @ObservedObject private var storage = WorkspaceStorage.shared
     @Environment(\.openWindow) private var openWindow
 
     private var isWorkspaceWindow: Bool { appState != nil }
@@ -84,7 +88,7 @@ struct AppCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Window") {
-                openWindow(id: "main", value: UUID())
+                openWindow(id: "main", value: WindowOpener.newWindowID())
             }
             .keyboardShortcut("n", modifiers: .command)
 
@@ -103,6 +107,36 @@ struct AppCommands: Commands {
             }
             .keyboardShortcut("t", modifiers: .command)
             .disabled(appState?.selectedLayout == nil)
+        }
+
+        // The default save group includes performClose: (⌘W) and Close All.
+        // Replace it, not just its shortcut: an unavailable pane must never close a window.
+        CommandGroup(replacing: .saveItem) {
+            Button("패널 또는 탭 닫기") {
+                guard NSApp.currentEvent?.isARepeatKey != true,
+                      let appState, let window = NSApp.keyWindow, window.attachedSheet == nil,
+                      WorkspaceWindowRegistry.shared.liveEntries().contains(where: {
+                          $0.state === appState && $0.window === window
+                      }) else { return }
+                if appState.showQuickSwitcher { appState.showQuickSwitcher = false }
+                else if let preview, preview.agent != nil { preview.close() }
+                else { appState.closeFocusedPane() }
+            }
+            .keyboardShortcut("w", modifiers: .command)
+            .disabled(!isWorkspaceWindow)
+
+            Button("창 닫기") {
+                guard NSApp.currentEvent?.isARepeatKey != true else { return }
+                NSApp.keyWindow?.performClose(nil)
+            }
+            .keyboardShortcut("w", modifiers: [.command, .shift])
+            .disabled(!isWorkspaceWindow)
+
+            Button("닫은 창 다시 열기") {
+                if let id = storage.closedWindowIDs.last { openWindow(id: "main", value: id) }
+            }
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(storage.closedWindowIDs.isEmpty)
         }
 
         CommandMenu("Tabs") {
@@ -172,7 +206,11 @@ struct AppCommands: Commands {
     }
 }
 
-    /// 앱 시작 시 아직 macOS scene restoration이 만들지 않은 상태만 정확한 ID로 연다.
+private extension NSEvent {
+    var isARepeatKey: Bool { type == .keyDown && isARepeat }
+}
+
+/// 앱 시작 시 아직 macOS scene restoration이 만들지 않은 상태만 정확한 ID로 연다.
 enum WindowRestorer {
     private static var didRun = false
 
@@ -182,7 +220,7 @@ enum WindowRestorer {
         didRun = true
         // 시스템 상태 복원이 창을 이미 띄웠을 수 있으므로 잠시 뒤 부족분 계산
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            for state in WorkspaceStorage.shared.unclaimedWindowStates() {
+            for state in WorkspaceStorage.shared.unclaimedWindowStates() where !WorkspaceStorage.shared.closedWindowIDs.contains(state.id) {
                 openWindow(id: "main", value: state.id)
             }
         }

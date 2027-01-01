@@ -24,7 +24,7 @@ final class WorkspaceWindowRegistry: ObservableObject {
 
     func register(_ state: AppState) {
         removeDeadEntries()
-        guard !entries.contains(where: { $0.state === state }) else { return }
+        guard !state.hasClosed, !entries.contains(where: { $0.state === state }) else { return }
         let entry = Entry(state: state)
         entry.observation = state.objectWillChange.sink { [weak self, weak state] _ in
             // objectWillChange는 값이 바뀌기 직전에 오므로 다음 main turn에서 갱신한다.
@@ -77,10 +77,13 @@ final class WorkspaceWindowRegistry: ObservableObject {
         }
     }
 
-    /// CLI용 — 살아 있는 창(AppState)과 그 NSWindow. 등록 순서 유지.
-    func liveEntries() -> [(state: AppState, window: NSWindow?)] {
+    /// A state awaiting attachment isn't a window. Hidden and minimized windows still are.
+    func liveEntries() -> [(state: AppState, window: NSWindow)] {
         removeDeadEntries()
-        return entries.compactMap { entry in entry.state.map { ($0, entry.window) } }
+        return entries.compactMap { entry in
+            guard let state = entry.state, let window = entry.window else { return nil }
+            return (state, window)
+        }
     }
 
     func canJump(to cwd: String, host: String? = nil, preferredState: AppState) -> Bool {

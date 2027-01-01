@@ -49,7 +49,7 @@ struct ContentView: View {
     }
 
     var body: some View {
-        workspaceLayout
+        WorkspaceSurface(isCompact: sidebarBinding)
         .overlay {
             if appState.showQuickSwitcher {
                 QuickSwitcherOverlay()
@@ -83,6 +83,7 @@ struct ContentView: View {
         }
         .onAppear {
             if appState.shouldCloseOnAppearance {
+                WindowRestorer.openRemainingWindowsIfNeeded(openWindow)
                 dismiss()
                 return
             }
@@ -104,30 +105,32 @@ struct ContentView: View {
 }
 
 extension ContentView {
-    /// 작업 창: 단색 바탕 위에 사이드바 카드와 터미널 카드가 같은 간격으로 떠 있다.
-    /// 카드는 그림자 없이 머리카락 선으로 맺는다 — 짙은 바탕에서 그림자는 보이지 않고
-    /// 라이트에서는 카드를 무겁게 들어 올렸다.
-    private var workspaceLayout: some View {
-        HStack(spacing: Self.cardGap) {
-            SidebarView(isCompact: sidebarBinding)
-                .frame(width: isSidebarCompact ? Sidebar.compactWidth : Sidebar.workspaceWidth)
-                .clipShape(RoundedRectangle(cornerRadius: Self.cardRadius, style: .continuous))
-                .overlay(cardRim)
-
-            // 터미널 카드의 라운딩·테두리는 TerminalAreaView 안에서 그린다. 탭을 나누면
-            // 패널마다 카드가 되어 사이드바 카드와 같은 간격으로 나란히 선다.
-            TerminalAreaView()
-        }
-        .padding(Self.cardGap)
-        .background(Color(Chrome.canvas))
-    }
-
     static let cardGap: CGFloat = 8
     static let cardRadius: CGFloat = 12
+}
 
-    private var cardRim: some View {
-        RoundedRectangle(cornerRadius: Self.cardRadius, style: .continuous)
-            .strokeBorder(Color(Chrome.hairline), lineWidth: 1)
+/// 두 배치에서 같은 터미널과 사이드바를 유지한다. 신호등은 사이드바를 접거나 탭을 옮겨도 같은 자리에 둔다.
+struct WorkspaceSurface: View {
+    @Binding var isCompact: Bool
+    @AppStorage(WindowLayoutStyle.preference) private var style = WindowLayoutStyle.initial
+
+    var body: some View {
+        HStack(spacing: ContentView.cardGap) {
+            SidebarView(isCompact: $isCompact)
+                .frame(width: isCompact ? style.compactSidebarWidth : Sidebar.workspaceWidth)
+                .clipShape(RoundedRectangle(cornerRadius: ContentView.cardRadius, style: .continuous))
+                .padding(.top, isCompact ? WindowLayoutStyle.headerHeight : 0)
+
+            TerminalAreaView(style: style, isCompact: isCompact)
+        }
+        .overlay(alignment: .topLeading) {
+            IntegratedTrafficLights()
+                .frame(width: WindowLayoutStyle.lightsWidth, height: WorkspaceTabStrip.height)
+                .padding(.leading, WindowLayoutStyle.titleInset)
+                .padding(.top, ContentView.cardGap)
+        }
+        .padding(ContentView.cardGap)
+        .background(Color(Chrome.canvas))
     }
 }
 

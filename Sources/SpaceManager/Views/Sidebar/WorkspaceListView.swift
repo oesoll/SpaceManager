@@ -190,9 +190,14 @@ struct WorkspaceHostChoices: View {
 /// `isMovableByWindowBackground` 창에서는 커밋마다 AppKit이 뷰 트리 전체로
 /// 드래그 영역을 다시 계산한다(스피너 하나에 CPU +25%p 측정). 회전을
 /// CABasicAnimation으로 렌더 서버에 넘겨 메인 스레드가 프레임마다 깨지 않게 한다.
-private struct ActivitySpinner: NSViewRepresentable {
+struct ActivitySpinner: NSViewRepresentable {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appearsActive) private var active
+
     func makeNSView(context: Context) -> ActivitySpinnerView { ActivitySpinnerView() }
-    func updateNSView(_ nsView: ActivitySpinnerView, context: Context) {}
+    func updateNSView(_ view: ActivitySpinnerView, context: Context) {
+        view.moves = active && !reduceMotion
+    }
 }
 
 /// 장식 전용 레이어 뷰. 행 안에 박힌 AppKit 뷰는 SwiftUI 탭 제스처보다 먼저
@@ -200,6 +205,7 @@ private struct ActivitySpinner: NSViewRepresentable {
 /// 스피너가 도는 행을 눌러도 선택·툴팁이 그대로 동작하도록 포인터를 통과시킨다.
 final class ActivitySpinnerView: NSView {
     private let arc = CAShapeLayer()
+    var moves = false { didSet { if moves != oldValue { refreshSpin() } } }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -236,9 +242,13 @@ final class ActivitySpinnerView: NSView {
     // 창에 붙을 때마다 다시 건다 — 창에서 떨어지면 CA가 애니메이션을 제거한다.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        arc.removeAnimation(forKey: "spin")
-        guard window != nil else { return }
         viewDidChangeEffectiveAppearance()
+        refreshSpin()
+    }
+
+    private func refreshSpin() {
+        arc.removeAnimation(forKey: "spin")
+        guard window != nil, moves else { return }
         let spin = CABasicAnimation(keyPath: "transform.rotation.z")
         spin.fromValue = 0
         spin.toValue = -2 * Double.pi   // AppKit 좌표계(y 위)에서 시계 방향

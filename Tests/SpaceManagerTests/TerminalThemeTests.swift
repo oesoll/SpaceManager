@@ -32,7 +32,7 @@ final class TerminalThemeTests: XCTestCase {
         }
         XCTAssertEqual(TerminalPalette.workspaceLight.colors["background"], "#ffffff")
         // 워크스페이스 터미널 카드(GlassSurfacePolicy.terminalCardColor)와 같은 바탕.
-        XCTAssertEqual(TerminalPalette.workspaceDark.colors["background"], "#1e1e1e")
+        XCTAssertEqual(TerminalPalette.workspaceDark.colors["background"], "#1b1c1f")
     }
 
     /// Claude `*-ansi` 테마의 실제 출력: 97은 본문 강조, 37은 보조 글자, 94는 인라인 코드·링크.

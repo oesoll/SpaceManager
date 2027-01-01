@@ -129,4 +129,38 @@ final class RemoteActivityMirrorTests: XCTestCase {
         XCTAssertNotNil(scanner.workspaceActivity[home + "/myworld/flat"])
         XCTAssertTrue(scanner.generatingDirectories.contains(home + "/myworld/flat"))
     }
+
+    @MainActor
+    func testMirrorChangeDoesNotRescanLocalFilesButMixedBatchStillDiscovers() async throws {
+        let projects = tempDir.appendingPathComponent("remote-local")
+        let project = projects.appendingPathComponent("project")
+        let mirrors = tempDir.appendingPathComponent("remote")
+        let mirror = mirrors.appendingPathComponent("arch/activity.json")
+        let scanner = RecentActivityScanner(projectsDir: projects,
+            codexSessionsDir: tempDir.appendingPathComponent("codex"),
+            geminiDir: tempDir.appendingPathComponent("gemini"), remoteMirrorsDir: mirrors)
+        defer { scanner.setVisible(false) }
+
+        // Start with missing roots so only the explicit event batches below are observed.
+        scanner.setVisible(true)
+        for _ in 0..<100 where scanner.isScanning { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertFalse(scanner.isScanning)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mirror.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let file = project.appendingPathComponent("one.jsonl")
+        try #"{"type":"user","cwd":"/synthetic/local","message":{"content":"local"}}"#
+            .write(to: file, atomically: true, encoding: .utf8)
+        let now = Date().timeIntervalSince1970
+        try snapshot(generatedAt: now, records: [
+            ["provider": "codex", "id": "one", "cwd": "/srv/remote", "mtime": now, "lastActivity": now],
+        ]).write(to: mirror)
+        scanner.filesChanged([mirror.path])
+        try await Task.sleep(nanoseconds: 1_400_000_000) // past one-second discovery delay
+        XCTAssertEqual(scanner.sessions.map(\.id), ["arch:codex:one"])
+        XCTAssertEqual(scanner.fileStatCount, 0)
+
+        scanner.filesChanged([mirror.path, file.path])
+        for _ in 0..<100 where scanner.fileStatCount == 0 { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertTrue(scanner.sessions.contains { $0.id == "claude:one" })
+    }
 }

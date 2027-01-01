@@ -101,4 +101,23 @@ final class AgentActivitySourceTests: XCTestCase {
         XCTAssertEqual(cache.classic.count, 0)
     }
 
+    func testCodexUsesFirstMetadataAndNewestUserAcrossPartialLines() throws {
+        let file = tempDir.appendingPathComponent("partial.jsonl")
+        let rows = [
+            "{bad", #"{"type":"session_meta","payload":{"id":"first","cwd":"/synthetic/one"}}"#,
+            #"{"type":"session_meta","payload":{"id":"second","cwd":"/synthetic/two"}}"#,
+            String(repeating: "x", count: 200_000),
+            #"{"payload":{"type":"user_message","message":"older"}}"#,
+            #"{"payload":{"type":"user_message","message":"newest"}}"#,
+            #"{"timestamp":"2026-07-22T01:04:00Z"}"#, #"{"timestamp":"invalid"}"#, "{unfinished"
+        ]
+        try rows.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-07-22T01:05:00Z"))
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+        let record = try XCTUnwrap(AgentActivitySources.scanCodex(sessionsDir: tempDir, now: now).first)
+        XCTAssertEqual(record.id, "codex:first")
+        XCTAssertEqual(record.cwd, "/synthetic/one")
+        XCTAssertEqual(record.snippet, "newest")
+        XCTAssertEqual(record.lastActivity, now.addingTimeInterval(-60))
+    }
 }

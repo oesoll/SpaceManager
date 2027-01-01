@@ -1,7 +1,7 @@
 import Foundation
 
-/// A slot covers setup through the first usable frame, not the lifetime of the
-/// terminal. An unreachable host must not keep panes on another host waiting.
+/// Limit bursts through the first usable frame. A silent SSH viewer keeps
+/// waiting for its own frame, but releases capacity for other visible panes.
 @MainActor
 final class VisiblePaneStarts {
     static let shared = VisiblePaneStarts()
@@ -11,8 +11,13 @@ final class VisiblePaneStarts {
         let start: () -> Void
     }
     private var waiting: [Request] = []
-    private var starting: [UUID: String] = [:]
+    private var starting: [UUID: (host: String, expiry: DispatchWorkItem)] = [:]
     private var scheduled = false
+    private let setupTimeout: TimeInterval
+
+    init(setupTimeout: TimeInterval = 3) {
+        self.setupTimeout = setupTimeout
+    }
 
     func enqueue(_ id: UUID, host: String, start: @escaping () -> Void) {
         let request = Request(id: id, host: host, start: start)
@@ -26,7 +31,7 @@ final class VisiblePaneStarts {
 
     func finish(_ id: UUID) {
         waiting.removeAll { $0.id == id }
-        starting[id] = nil
+        starting.removeValue(forKey: id)?.expiry.cancel()
         schedule()
     }
 
@@ -36,10 +41,13 @@ final class VisiblePaneStarts {
         DispatchQueue.main.async {
             self.scheduled = false
             guard self.starting.count < 8, let i = self.waiting.firstIndex(where: { request in
-                self.starting.values.filter { $0 == request.host }.count < 4
+                self.starting.values.filter { $0.host == request.host }.count < 4
             }) else { return }
             let request = self.waiting.remove(at: i)
-            self.starting[request.id] = request.host
+            let id = request.id
+            let expiry = DispatchWorkItem { [weak self = self] in self?.finish(id) }
+            self.starting[id] = (request.host, expiry)
+            DispatchQueue.main.asyncAfter(deadline: .now() + self.setupTimeout, execute: expiry)
             request.start()
             self.schedule()
         }

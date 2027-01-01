@@ -71,6 +71,9 @@ final class AgentPaneReconnectTests: XCTestCase {
         }
         XCTAssertTrue(wait(5) { attaches() >= 1 }, "the pane never attached")
         XCTAssertTrue(wait(5) { session.isReconnecting }, "the attach ended (\(firstExit)) but the pane did not start reconnecting")
+        // A detached legacy host can lose its frame before retry. The
+        // replacement must still be able to launch offscreen.
+        if blankReplacement { old.removeFromSuperview(); old.frame = .zero }
         XCTAssertTrue(wait(10) { attaches() >= 2 }, "the pane did not attach again")
         XCTAssertTrue(wait(5) { !session.isReconnecting }, "the new connection was never taken")
         let replacement = try XCTUnwrap(session.terminalView)

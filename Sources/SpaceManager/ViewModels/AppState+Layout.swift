@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 
 /// A real tab whose preset picker is requested. Its tab can arrive on the layout watch after this receipt.
@@ -14,23 +15,62 @@ struct LayoutPresetDestination: Equatable {
 /// 화면은 명령의 결과를 기다리지 않는다. 클릭·끌기는 즉시 보이고(아래 `LayoutInteraction`),
 /// 파일의 새 version이 오면 그것으로 갈아 끼운다.
 final class LayoutInteraction: ObservableObject {
-    /// 고르는 상자를 띄운, 아직 데이터에 없는 자리.
-    struct Pending: Equatable {
-        let workspaceKey: String
-        let tabID: String
-        let beside: String
-        let dir: LayoutNode.Direction
-        let paneID: String
-        static func == (lhs: Pending, rhs: Pending) -> Bool { lhs.paneID == rhs.paneID }
+    let paneDrag = PaneDragSession()
+
+    // Changing the tab position can move a pane under a stationary pointer.
+    // Ignore that enter event until the pointer itself moves, with no timer.
+    private var pointerAtLayoutChange: CGPoint?
+
+    func windowLayoutChanged(pointer: CGPoint) {
+        paneDrag.clear()
+        pointerAtLayoutChange = pointer
     }
 
-    @Published var pending: Pending?
-    /// 새 탭을 고르는 중인 워크스페이스(키). 탭 전체가 고르는 상자가 된다.
-    @Published var pendingTab: String?
-    var pendingContext: AgentPickerContext?
+    func acceptsHover(at pointer: CGPoint) -> Bool {
+        guard pointer != pointerAtLayoutChange else { return false }
+        pointerAtLayoutChange = nil
+        return true
+    }
+
+    /// 한 편집기, 한 자리. 탭으로 갔다 돌아와도 처음 가리킨 패널과 입력 중인 값은 바뀌지 않는다.
+    struct Draft {
+        let workspaceKey: String
+        let tabID: String
+        var beside: String
+        var placement: TerminalPlacement
+        let context: AgentPickerContext
+        let paneID = "pending-" + UUID().uuidString
+
+        func isIn(_ key: String, _ tab: WorkspaceLayout.Tab) -> Bool {
+            workspaceKey == key && tabID == tab.id && tab.root.paneIDs.contains(beside)
+        }
+
+        func preview(in root: LayoutNode) -> LayoutNode {
+            guard let side = placement.side else { return root }
+            return root.inserting(paneID, beside: beside, dir: side.dir, after: side.after)
+        }
+    }
+
+    @Published var draft: Draft?
+    var pending: Draft? { draft?.placement == .tab ? nil : draft }
+    var pendingTab: String? { draft?.placement == .tab ? draft?.workspaceKey : nil }
+    var pendingContext: AgentPickerContext? { draft?.context }
+    // split/tab new가 먼저 배치를 쓰고, 에이전트를 띄운 뒤에야 응답한다. 둘 다 도착하기 전까지
+    // 선택기를 원래 배치 위에 둔다. 새 배치에 임시 패널을 한 번 더 끼우면 이웃이 두 번 줄어든다.
+    @Published var launchPreview: WorkspaceLayout?
+    var launchObservation: AnyCancellable?
+    var handoffs: Set<String> = []
+
+    func presentation(of current: WorkspaceLayout) -> WorkspaceLayout {
+        guard let preview = launchPreview, preview.workspace == current.workspace,
+              preview.host == current.host else { return current }
+        return preview
+    }
+
     @Published var pendingLayoutPreset: LayoutPresetDestination?
     @Published var isOpeningPresetTab = false
     @Published var presetTabError: String?
+    @Published var moveError: String?
     /// 방금 누른 패널. 명령이 파일에 닿기 전까지 이것을 포커스로 그린다.
     @Published var focusOverrides: [String: String] = [:]
     /// 방금 고른 탭. 마찬가지로 파일이 따라잡을 때까지.
@@ -40,10 +80,18 @@ final class LayoutInteraction: ObservableObject {
         let queue: DispatchQueue
         let token: UUID
         var version: Int?
+        var pendingFocus: DispatchWorkItem?
     }
     var selectionWrites: [String: SelectionWrite] = [:]
     /// 명령을 보낸 뒤 그 결과(version)가 오기 전까지 이 탭을 이 모양으로 그린다(끌기를 놓은 직후 등).
     @Published var rootOverride: (key: String, tab: String, root: LayoutNode, until: Int)?
+
+    func root(of tab: WorkspaceLayout.Tab, in layout: WorkspaceLayout) -> LayoutNode {
+        if let held = rootOverride, held.key == Self.tabKey(layout, tab.id), layout.version < held.until {
+            return held.root
+        }
+        return tab.root
+    }
 
     /// 배치가 없는 워크스페이스에 배치를 만드는 중이거나 못 만든 것(키: 배치 키).
     enum Creation: Equatable { case inProgress, failed(String) }
@@ -125,22 +173,22 @@ final class LayoutTerminals {
     private var lastDisplayed: [String: Date] = [:]
     /// 지난번에 본 보이는 패널들. 여기서 빠지는 순간이 그 패널이 마지막으로 보인 때다.
     private var shown: Set<String> = []
-    /// 가려진 세션 패널이 attach를 내리기까지. 세션 층은 보는 창이 하나도 없는 워크스페이스만 65분 쉰 뒤 재우므로
-    /// (SEOL 11/01: "꺼지는 단위는 워크스페이스 단위로") 가려진 패널이 attach를 쥐고 있으면 아무것도 잠들지 못한다.
-    /// 그렇다고 가려지자마자 내리면 탭·워크스페이스를 오갈 때마다 다시 붙느라 늦다(SEOL이 짚은 전환 지연).
-    /// 10분이면 방금 본 탭은 바로 보이고, 잠들기(65분)는 막지 않는다.
+    /// 기존 10분은 모든 연결에 보장한다. 그 뒤에는 최근 정상 연결만 더 유지한다.
+    /// 숨은 화면은 렌더링하지 않지만 viewer가 워크스페이스의 수면을 막으므로 상한을 둔다.
     static let parkAfter: TimeInterval = 600
+    static let recentLimit = 8
+    static let recentLifetime: TimeInterval = 30 * 60
+    static let currentLifetime: TimeInterval = 55 * 60
 
-    /// 화면에 보이는 패널(`displayed`)은 시각을 적고, 가려진 지 `grace`가 지난 세션 패널은 attach를 내린다.
-    /// 패널을 다시 보면 attach가 다시 뜨고, 세션 층이 잠든 세션을 깨우며 마지막 화면부터 보인다. 셸 패널은 내리면
-    /// 그 셸이 끝나므로 두고, 세션 층의 세션을 보이는 패널만 내린다.
     func parkHidden(displayed: Set<String>, now: Date = Date(), grace: TimeInterval = LayoutTerminals.parkAfter) {
         note(displayed: displayed, now: now)
         let attached = Set(sessions.filter { _, session in
             if case .agent = session.attachment { return session.holdsAttach }
             return false
         }.keys)
-        for key in Self.toPark(attached: attached, displayed: displayed, lastDisplayed: lastDisplayed, now: now, grace: grace) {
+        let healthy = Set(attached.filter { sessions[$0]?.canKeepWarm == true })
+        for key in Self.toPark(attached: attached, displayed: displayed, lastDisplayed: lastDisplayed,
+                               now: now, grace: grace, healthy: healthy) {
             sessions[key]?.park()
         }
     }
@@ -161,10 +209,24 @@ final class LayoutTerminals {
 
     func lastSeen(_ key: String) -> Date? { lastDisplayed[key] }
 
-    /// 내릴 패널: attach가 붙은 세션 패널 가운데 지금 안 보이고, 마지막으로 보인 지 `grace`가 지난 것.
     static func toPark(attached: Set<String>, displayed: Set<String>, lastDisplayed: [String: Date],
-                       now: Date, grace: TimeInterval) -> [String] {
-        attached.subtracting(displayed).filter { now.timeIntervalSince(lastDisplayed[$0] ?? .distantPast) >= grace }.sorted()
+                       now: Date, grace: TimeInterval, healthy: Set<String> = []) -> [String] {
+        func workspace(_ key: String) -> Substring { key.prefix { $0 != "/" } }
+        let current = Set(displayed.map(workspace))
+        let hidden = attached.subtracting(displayed)
+        // Count even the newest panes against the extended retention budget.
+        let warm = hidden.intersection(healthy).filter { key in
+            guard let last = lastDisplayed[key] else { return false }
+            let limit = current.contains(workspace(key)) ? currentLifetime : recentLifetime
+            return now.timeIntervalSince(last) < limit
+        }.sorted { a, b in
+            let left = lastDisplayed[a] ?? .distantPast
+            let right = lastDisplayed[b] ?? .distantPast
+            return left == right ? a < b : left > right
+        }.prefix(recentLimit)
+        return hidden.subtracting(warm).filter {
+            now.timeIntervalSince(lastDisplayed[$0] ?? .distantPast) >= grace
+        }.sorted()
     }
 
     var all: [TerminalSession] { Array(sessions.values) }
@@ -210,6 +272,10 @@ extension AppState {
     /// 파일이 따라잡은 임시 상태를 걷는다(포커스·탭).
     func settleLayoutOverrides(_ layout: WorkspaceLayout) {
         let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+        if let draft = layoutInteraction.draft, draft.workspaceKey == key, !draft.context.isLaunching,
+           displayedTab(of: layout).map({ draft.isIn(key, $0) }) != true {
+            cancelLayoutSplit()
+        }
         if layoutInteraction.layoutCreation[key] != nil { layoutInteraction.layoutCreation[key] = nil }
         if let write = layoutInteraction.selectionWrites[key] {
             guard let version = write.version, layout.version >= version else { return }
@@ -248,12 +314,26 @@ extension AppState {
         if layoutInteraction.activeTabOverrides[key] != nil { layoutInteraction.activeTabOverrides[key] = nil }
     }
 
-    private func writeLayoutSelection(_ arguments: [String], in layout: WorkspaceLayout, key: String) {
+    private func writeLayoutSelection(_ arguments: [String], in layout: WorkspaceLayout, key: String, hover: Bool = false) {
         // A pane focus can also select a tab. Put both writes on the same lane.
         let queue = layoutInteraction.selectionWrites[key]?.queue
             ?? DispatchQueue(label: "SpaceManager.LayoutSelection", qos: .userInitiated)
         let token = UUID()
-        layoutInteraction.selectionWrites[key] = .init(queue: queue, token: token)
+        // Hover changes the responder immediately. Only an unstarted hover write may be
+        // superseded. Tab choices and explicit clicks still run in order on this queue.
+        layoutInteraction.selectionWrites[key]?.pendingFocus?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.layoutInteraction.selectionWrites[key]?.token == token else { return }
+            self.layoutInteraction.selectionWrites[key]?.pendingFocus = nil
+            self.commitLayoutSelection(arguments, in: layout, key: key, queue: queue, token: token)
+        }
+        layoutInteraction.selectionWrites[key] = .init(queue: queue, token: token, pendingFocus: hover ? work : nil)
+        if hover { DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(85), execute: work) }
+        else { work.perform() }
+    }
+
+    private func commitLayoutSelection(_ arguments: [String], in layout: WorkspaceLayout, key: String,
+                                       queue: DispatchQueue, token: UUID) {
         runLayoutCommand(arguments, layout: layout, on: queue) { [weak self] result in
             guard let self, self.layoutInteraction.selectionWrites[key]?.token == token else { return }
             switch result {
@@ -273,12 +353,12 @@ extension AppState {
         }
     }
 
-    func focusLayoutPane(_ pane: String, in layout: WorkspaceLayout) {
+    func focusLayoutPane(_ pane: String, in layout: WorkspaceLayout, hover: Bool = false) {
         guard let tab = layout.tab(containing: pane) else { return }
         let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
         layoutInteraction.focusOverrides[key] = pane
         layoutInteraction.activeTabOverrides[key] = tab.id
-        writeLayoutSelection(["focus", pane], in: layout, key: key)
+        writeLayoutSelection(["focus", pane], in: layout, key: key, hover: hover)
     }
 
     func selectLayoutTab(_ tab: String, in layout: WorkspaceLayout) {
@@ -304,8 +384,8 @@ extension AppState {
               layoutInteraction.pendingTab != layoutKey,
               let layout = LayoutDirectory.shared.layouts[layoutKey],
               let displayed = displayedTab(of: layout), displayed.id == tab else { return false }
-        guard let pane else { return true }
         if let pending = layoutInteraction.pending, pending.workspaceKey == layoutKey, pending.tabID == tab { return false }
+        guard let pane else { return true }
         if let zoom = displayed.zoom, zoom != pane { return false }
         if let held = layoutInteraction.focusOverrides[layoutKey], displayed.root.paneIDs.contains(held) {
             return held == pane
@@ -340,7 +420,10 @@ extension AppState {
         let root = tab.root.resizing(path: boundary.path, sizes: sizes)
         layoutInteraction.rootOverride = (LayoutInteraction.tabKey(layout, tab.id), tab.id, root, layout.version + 1)
         runLayoutCommand(args, layout: layout) { result in
-            if case .failure = result { self.layoutInteraction.rootOverride = nil }
+            if case .failure(let failure) = result {
+                self.layoutInteraction.rootOverride = nil
+                self.layoutInteraction.moveError = failure.message
+            }
         }
     }
 
@@ -350,7 +433,10 @@ extension AppState {
         let root = tab.root.swappingPanes(a, b)
         layoutInteraction.rootOverride = (LayoutInteraction.tabKey(layout, tab.id), tab.id, root, layout.version + 1)
         runLayoutCommand(["swap", a, b], layout: layout) { result in
-            if case .failure = result { self.layoutInteraction.rootOverride = nil }
+            if case .failure(let failure) = result {
+                self.layoutInteraction.rootOverride = nil
+                self.layoutInteraction.moveError = failure.message
+            }
         }
     }
 
@@ -361,7 +447,35 @@ extension AppState {
         guard !root.sameArrangement(as: tab.root) else { return }  // 이미 그 자리
         layoutInteraction.rootOverride = (LayoutInteraction.tabKey(layout, tab.id), tab.id, root, layout.version + 1)
         runLayoutCommand(["move", pane, "--beside", target, "--" + side.rawValue], layout: layout) { result in
-            if case .failure = result { self.layoutInteraction.rootOverride = nil }
+            if case .failure(let failure) = result {
+                self.layoutInteraction.rootOverride = nil
+                self.layoutInteraction.moveError = failure.message
+            }
+        }
+    }
+
+    /// A cross-tab drop moves the original pane, including its shell. Target a real pane ID
+    /// so a vanished destination cannot accidentally create a tab named after its ID.
+    func movePane(_ pane: String, toTab destination: String?, in layout: WorkspaceLayout) {
+        guard let source = layout.tab(containing: pane) else { return }
+        let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+        let arguments: [String]
+        if let destination {
+            guard let tab = layout.tabs.first(where: { $0.id == destination }), tab.id != source.id,
+                  let anchor = tab.zoom ?? tab.focus ?? tab.root.paneIDs.first else { return }
+            arguments = ["move", pane, "--beside", anchor, "--right", "--focus"]
+        } else {
+            guard source.root.paneIDs.count > 1 else { return }
+            var number = layout.tabs.count + 1
+            while layout.tabs.contains(where: { $0.name == "tab\(number)" }) { number += 1 }
+            arguments = ["move", pane, "--tab", "tab\(number)", "--focus"]
+        }
+        let queue = layoutInteraction.selectionWrites[key]?.queue ?? .global(qos: .userInitiated)
+        layoutInteraction.selectionWrites[key]?.pendingFocus?.cancel()
+        layoutInteraction.selectionWrites[key] = nil
+        clearSelectionOverrides(for: key)
+        runLayoutCommand(arguments, layout: layout, on: queue) { [weak self] result in
+            if case .failure(let failure) = result { self?.layoutInteraction.moveError = failure.message }
         }
     }
 
@@ -375,42 +489,43 @@ extension AppState {
 
     // MARK: - 새 자리(고르는 상자)
 
-    /// ⌘D: 포커스된 패널 옆에 자리를 만들고 상자를 띄운다. 고르기 전에는 데이터에 쓰지 않는다.
     func beginLayoutSplit(_ axis: PaneAxis, in layout: WorkspaceLayout, beside pane: String? = nil) {
+        chooseTerminalPlacement(axis == .horizontal ? .right : .below, in: layout, beside: pane)
+    }
+
+    func beginLayoutNewTab(in layout: WorkspaceLayout) {
+        chooseTerminalPlacement(.tab, in: layout)
+    }
+
+    func chooseTerminalPlacement(_ placement: TerminalPlacement, in layout: WorkspaceLayout, beside pane: String? = nil) {
         let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
         guard let workspace = selectedWorkspace, layoutKey(for: workspace) == key,
               let tab = displayedTab(of: layout), layoutInteraction.pendingContext?.isLaunching != true,
               !layoutInteraction.isOpeningPresetTab,
               layoutInteraction.pendingLayoutPreset != .init(workspaceKey: key, tabID: tab.id) else { return }
+        if var draft = layoutInteraction.draft, draft.isIn(key, tab) {
+            let next = pane ?? draft.beside
+            guard tab.root.paneIDs.contains(next), draft.placement != placement || draft.beside != next else { return }
+            draft.beside = next
+            draft.placement = placement
+            layoutInteraction.draft = draft
+            return
+        }
         let target = pane ?? tab.zoom ?? layoutInteraction.focusOverrides[key].flatMap { tab.root.paneIDs.contains($0) ? $0 : nil }
             ?? tab.focus ?? tab.root.paneIDs.first
         guard let target, tab.root.paneIDs.contains(target) else { return }
-        let context = makeLaunchPicker(for: workspace)
-        layoutInteraction.pendingContext = context
-        layoutInteraction.pendingTab = nil
-        layoutInteraction.pending = .init(workspaceKey: key,
-                                          tabID: tab.id, beside: target, dir: axis == .horizontal ? .row : .col,
-                                          paneID: "pending-" + UUID().uuidString)
+        layoutInteraction.draft = .init(workspaceKey: key, tabID: tab.id, beside: target,
+                                        placement: placement, context: makeLaunchPicker(for: workspace))
     }
 
     func cancelLayoutSplit() {
-        if layoutInteraction.pending != nil { layoutInteraction.pending = nil }
-        if layoutInteraction.pendingTab != nil { layoutInteraction.pendingTab = nil }
-        layoutInteraction.pendingContext = nil
+        if layoutInteraction.draft != nil { layoutInteraction.draft = nil }
+        layoutInteraction.launchObservation = nil
+        if layoutInteraction.launchPreview != nil { layoutInteraction.launchPreview = nil }
     }
 
     // MARK: - 탭
 
-    /// ⌘T: 고르기 전에는 데이터에 쓰지 않는다.
-    func beginLayoutNewTab(in layout: WorkspaceLayout) {
-        guard let workspace = selectedWorkspace, layoutInteraction.pendingContext?.isLaunching != true,
-              !layoutInteraction.isOpeningPresetTab else { return }
-        layoutInteraction.pending = nil
-        layoutInteraction.pendingContext = makeLaunchPicker(for: workspace)
-        layoutInteraction.pendingTab = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
-    }
-
-    /// Holding + creates a real, focused shell tab before handing it to the preset picker.
     func openLayoutPresetTab(in layout: WorkspaceLayout) {
         let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
         guard let workspace = selectedWorkspace, layoutKey(for: workspace) == key,
@@ -442,79 +557,120 @@ extension AppState {
     }
 
     private func makeLaunchPicker(for workspace: Workspace) -> AgentPickerContext {
-        let context = AgentPickerContext(claudeModels: AgentModelCatalog.claudeFallback(), codexModels: AgentModelCatalog.codex())
+        let context = AgentPickerContext(claudeModels: AgentModelCatalog.claudeFallback(), codexModels: [])
         let host = sessionHost(for: workspace)
         let name = workspace.effectiveLayoutName
-        DispatchQueue.global(qos: .userInitiated).async {
-            let claude = AgentModelCatalog.claude()
+        // 첫 프레임은 파일 I/O 없이 띄운다. CLI를 훑는 시간과 원격 조회 시간은 서로 기다리지 않는다.
+        DispatchQueue.global(qos: .userInitiated).async { [weak context] in
+            let models = AgentModelCatalog.codex()
+            DispatchQueue.main.async { [weak context] in context?.codexModels = models }
+        }
+        DispatchQueue.global(qos: .utility).async { [weak context] in
+            let models = AgentModelCatalog.claude()
+            guard !models.isEmpty else { return }
+            DispatchQueue.main.async { [weak context] in context?.claudeModels = models }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak context] in
             let sessions = SessionLayer.backgroundSessions(workspace: name, host: host)
-            DispatchQueue.main.async {
-                if !claude.isEmpty { context.claudeModels = claude }
-                context.backgroundSessions = sessions
-            }
+            DispatchQueue.main.async { [weak context] in context?.backgroundSessions = sessions }
         }
         return context
     }
 
     func launchTerminal(_ launch: LayoutTerminalLaunch, in layout: WorkspaceLayout, context: AgentPickerContext) {
         let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
-        guard layoutInteraction.pendingContext === context, !context.isLaunching else { return }
+        guard layoutInteraction.pendingContext === context, !context.isLaunching,
+              let workspace = selectedWorkspace, layoutKey(for: workspace) == key else { return }
         let placement: LayoutTerminalLaunch.Placement
         if layoutInteraction.pendingTab == key {
             placement = .tab
-        } else if let pending = layoutInteraction.pending, pending.workspaceKey == key {
-            placement = .split(beside: pending.beside, direction: pending.dir)
+        } else if let pending = layoutInteraction.pending, let tab = displayedTab(of: layout),
+                  pending.isIn(key, tab), let side = pending.placement.side {
+            placement = .split(beside: pending.beside, side: side)
         } else {
             return
         }
+        // The new pane takes focus. A delayed hover must not select the old pane after launch.
+        let queue = layoutInteraction.selectionWrites[key]?.queue ?? .global(qos: .userInitiated)
+        layoutInteraction.selectionWrites[key]?.pendingFocus?.cancel()
+        layoutInteraction.selectionWrites[key] = nil
+        layoutInteraction.launchPreview = layout
         context.isLaunching = true
         context.error = nil
         if case .harness(let spec) = launch {
             AgentPickerDefaults(engine: spec.engine, modelID: spec.modelID, effort: spec.effort).save()
         }
-        runLayoutCommand(launch.arguments(at: placement, cwd: layout.cwd), layout: layout) { [weak self] result in
-            guard let self, self.layoutInteraction.pendingContext === context else { return }
+        runLayoutCommand(launch.arguments(at: placement, cwd: layout.cwd), layout: layout,
+                         on: queue) { [weak self, weak context] result in
+            guard let self, let context, self.layoutInteraction.pendingContext === context else { return }
             switch result {
             case .success(let data):
                 struct Reply: Decodable { let tab: String?; let pane: String }
-                if let reply = try? JSONDecoder().decode(Reply.self, from: data) {
-                    if let tab = reply.tab { self.layoutInteraction.activeTabOverrides[key] = tab }
-                    self.layoutInteraction.focusOverrides[key] = reply.pane
+                guard let reply = try? JSONDecoder().decode(Reply.self, from: data) else {
+                    self.cancelLayoutSplit()
+                    return
                 }
-                self.cancelLayoutSplit()
+                if let tab = reply.tab { self.layoutInteraction.activeTabOverrides[key] = tab }
+                self.layoutInteraction.focusOverrides[key] = reply.pane
+                // $layouts의 현재 값과 이후 watch 양쪽을 본다. 수신 중에는 @Published가 아직 이전
+                // 배치이므로 다음 메인 루프에서 교체한다. 연결 단절 시에도 선택기에 갇히지 않는다.
+                self.layoutInteraction.launchObservation = LayoutDirectory.shared.$layouts
+                    .first { $0[key]?.panes[reply.pane] != nil }
+                    .timeout(.seconds(2), scheduler: DispatchQueue.main)
+                    .receive(on: DispatchQueue.main)
+                    .sink(receiveCompletion: { [weak self, weak context] _ in
+                        guard let self, let context, self.layoutInteraction.pendingContext === context else { return }
+                        self.cancelLayoutSplit()
+                    }, receiveValue: { _ in })
             case .failure(let failure):
+                self.layoutInteraction.launchPreview = nil
                 context.isLaunching = false
                 context.error = failure.message
             }
         }
     }
 
-    /// 탭을 닫는다. 그 안의 세션들은 뒤에서 계속 돈다.
-    /// 패널의 세션을 Fine으로 옮긴다(SEOL 11/01: "에이전트를 sm에서 Fine으로, 역방향으로도"). Fine이 그 세션에
-    /// 붙은 탭을 연 뒤에 이 패널을 닫는다 — 패널 닫기는 세션을 끝내지 않으므로 세션은 그대로 이어지고 보는
-    /// 앱만 바뀐다. 탭의 마지막 패널이면 탭을 닫고, 워크스페이스의 마지막 탭이면 패널을 남겨 둔다.
-    /// `completion`이 없으면(화면에서 누른 경우) 실패를 창으로 알린다. 있으면(`sm to-fine`) 실패 까닭을 넘긴다.
+    /// Fine이 같은 세션의 탭을 확인한 뒤에만 원본을 닫는다. 마지막 탭의 마지막 패널은 남긴다.
     func moveLayoutPaneToFine(_ pane: String, in layout: WorkspaceLayout, completion: ((String?) -> Void)? = nil) {
         guard let (name, host) = layout.agent(inPane: pane) else { completion?("pane \(pane) shows no session"); return }
-        let target = host == PeerDirectory.shared.localHostName ? name : name + "@" + host
+        let key = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
+        let source = key + "/" + pane
+        guard layoutInteraction.handoffs.insert(source).inserted else { completion?("이미 옮기는 중입니다"); return }
+        let finish: (String?) -> Void = { [weak self] failure in
+            self?.layoutInteraction.handoffs.remove(source)
+            if let completion { return completion(failure) }
+            guard let failure else { return }
+            let alert = NSAlert()
+            alert.messageText = "\(name)을 Fine으로 옮기지 못했습니다"
+            alert.informativeText = failure
+            alert.runModal()
+        }
         MainActor.assumeIsolated {
-            FineControl.attach(target) { [weak self] failure in
-                guard let self else { return }
-                if let failure {
-                    if let completion { return completion(failure) }
-                    let alert = NSAlert()
-                    alert.messageText = "\(name)을 Fine으로 옮기지 못했습니다"
-                    alert.informativeText = failure
-                    alert.runModal()
-                    return
+            let target = RevealTarget(name: name, host: host).attachment(on: PeerDirectory.shared.localHostName)
+            let kind = PeerDirectory.shared.agents.first { $0.name == name && $0.host == host }?.kind
+            let harness = kind.flatMap { FineControl.supportedHarnesses.contains($0) ? $0 : nil }
+            FineControl.attach(target, harness: harness) { [weak self] failure in
+                if let failure { return finish(failure) }
+                guard let self, let current = LayoutDirectory.shared.layouts[key],
+                      let shown = current.agent(inPane: pane), shown.name == name, shown.host == host,
+                      let tab = current.tab(containing: pane) else {
+                    return finish("옮기는 동안 원래 패널이 바뀌었습니다")
                 }
-                defer { completion?(nil) }
-                let current = LayoutDirectory.shared.layouts[LayoutDirectory.key(workspace: layout.workspace, host: layout.host)] ?? layout
-                guard let tab = current.tab(containing: pane) else { return }
-                if tab.root.paneIDs.count > 1 {
-                    self.closeLayoutPane(pane, in: current)
-                } else if current.tabs.count > 1 {
-                    self.closeLayoutTab(tab.id, in: current)
+                let command: [String]
+                if tab.root.paneIDs.count > 1 { command = ["close", pane] }
+                else if current.tabs.count > 1 { command = ["tab", "close", tab.id] }
+                else { return finish(nil) }
+                self.runLayoutCommand(command, layout: current) { result in
+                    switch result {
+                    case .failure(let error): finish("Fine 탭은 열렸지만 원래 패널을 닫지 못했습니다: \(error.message)")
+                    case .success(let data):
+                        struct Receipt: Decodable { let ok: Bool; let workspace: String }
+                        guard let receipt = try? JSONDecoder().decode(Receipt.self, from: data),
+                              receipt.ok, receipt.workspace == current.workspace else {
+                            return finish("Fine 탭은 열렸지만 원래 패널을 닫았는지 확인하지 못했습니다")
+                        }
+                        finish(nil)
+                    }
                 }
             }
         }
@@ -524,7 +680,7 @@ extension AppState {
     func movableToFine(tab: WorkspaceLayout.Tab, in layout: WorkspaceLayout) -> String? {
         let panes = tab.root.paneIDs
         guard panes.count == 1, let pane = panes.first, let (name, host) = layout.agent(inPane: pane),
-              // Fine 탭은 Claude·Codex만 보인다(셸 세션은 Fine이 받지 않는다).
+              // 셸 세션은 Fine이 받지 않는다.
               PeerDirectory.shared.agents.contains(where: { $0.name == name && $0.host == host }) else { return nil }
         return pane
     }
@@ -600,7 +756,7 @@ extension AppState {
     func layoutRollup(tab: WorkspaceLayout.Tab, in layout: WorkspaceLayout, directory: PeerDirectory) -> AgentAttention? {
         tab.root.paneIDs
             .compactMap(layout.agent(inPane:))
-            .compactMap { pane in directory.agents.first { $0.name == pane.name && $0.host == pane.host } }
+            .compactMap { pane in directory.paneAgent(name: pane.name, host: pane.host) }
             .map(directory.attention(of:))
             .max()
     }
@@ -609,25 +765,23 @@ extension AppState {
     func layoutNotices(tab: WorkspaceLayout.Tab, in layout: WorkspaceLayout, directory: PeerDirectory) -> [AttentionItem] {
         tab.root.paneIDs
             .compactMap(layout.agent(inPane:))
-            .compactMap { pane in directory.agents.first { $0.name == pane.name && $0.host == pane.host } }
+            .compactMap { pane in directory.paneAgent(name: pane.name, host: pane.host) }
             .compactMap(directory.notice(for:))
     }
 
-    /// ⌘J: 이 워크스페이스의 모든 탭에서 SEOL을 기다리는 패널로(막힘 > 오류 > 안 본 끝남, 오래 기다린 순).
-    func focusNextWaitingLayoutPane(_ layout: WorkspaceLayout, workspace: Workspace, directory: PeerDirectory) {
-        var candidates: [(tab: String, pane: String, attention: AgentAttention, since: Date)] = []
+    /// ⌘J: 이 워크스페이스의 모든 탭에서 SEOL을 기다리는 패널로(막힘 > 오류, 오래 기다린 순으로 순환).
+    static func nextWaitingPane(in layout: WorkspaceLayout, after current: String?, directory: PeerDirectory) -> String? {
+        var candidates: [(pane: String, attention: AgentAttention, since: Date)] = []
         for tab in layout.tabs {
             for pane in tab.root.paneIDs {
                 guard let (name, host) = layout.agent(inPane: pane),
-                      let agent = directory.agents.first(where: { $0.name == name && $0.host == host }) else { continue }
+                      let agent = directory.paneAgent(name: name, host: host), !agent.isStale else { continue }
                 let attention = directory.attention(of: agent)
-                if attention.needsSEOL { candidates.append((tab.id, pane, attention, agent.since)) }
+                if attention.needsSEOL { candidates.append((pane, attention, agent.since)) }
             }
         }
         candidates.sort { $0.attention != $1.attention ? $0.attention > $1.attention : $0.since < $1.since }
-        let current = focusedLayoutPane
-        guard let target = candidates.first(where: { $0.pane != current }) ?? candidates.first else { return }
-        // focus는 그 패널의 탭도 함께 앞으로 꺼낸다(세션 층의 focus가 active_tab을 바꾼다).
-        focusLayoutPane(target.pane, in: layout)
+        guard let index = candidates.firstIndex(where: { $0.pane == current }) else { return candidates.first?.pane }
+        return candidates[(index + 1) % candidates.count].pane
     }
 }

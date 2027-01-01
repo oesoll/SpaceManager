@@ -98,8 +98,7 @@ final class SessionStageTests: XCTestCase {
             window.alphaValue = 0 // Exercise real PTYs without floating a test window over the desktop.
             window.orderBack(nil)
         } else {
-            window.level = .floating
-            window.orderFrontRegardless()
+            window.orderBack(nil)
         }
         defer { session.cleanup(force: true); window.close() }
         let stage = director.stage
@@ -149,6 +148,13 @@ final class SessionStageTests: XCTestCase {
         XCTAssertEqual(get("count"), "1", "a deliberate stop must not wake by itself")
         XCTAssertNil(session.terminalView)
 
+        // Parking must not turn a deliberate stop into an implicit wake.
+        director.park()
+        director.begin()
+        XCTAssertTrue(wait(4) { director.state == "stopped" && stage.look == .dimmed })
+        XCTAssertNil(stage.live)
+        XCTAssertEqual(get("count"), "1")
+
         // 4. 멈춘 막 아래에서 키 → 깨운다.
         stage.keyDown(with: key)
         director.apply("stopped") // A duplicate heartbeat must not undo the explicit wake.
@@ -193,6 +199,8 @@ final class SessionStageTests: XCTestCase {
         XCTAssertEqual(stage.heldKeyCount, 1)
         XCTAssertFalse((candidate.readText(lastLines: 5) ?? "").contains("z"))
         try capture("02-reconnecting")
+        XCTAssertEqual(candidate.layer?.opacity, 0, "provisional text must not show through the previous grid")
+        let repaintAt = ProcessInfo.processInfo.systemUptime
         try put("allow-repaint", "yes")
         if blankReplacement {
             XCTAssertTrue(wait(3) { FileManager.default.fileExists(atPath: dir + "/blank-listening") })
@@ -202,6 +210,9 @@ final class SessionStageTests: XCTestCase {
         }
         XCTAssertTrue(wait(6) { !stage.isCovered && !session.isReconnecting },
                       "a ready but blank replacement must not wait indefinitely for output")
+        XCTAssertEqual(candidate.layer?.opacity, 1)
+        XCTAssertNil(stage.scene)
+        print("PROBE repaint-to-live blank=\(blankReplacement) \(ProcessInfo.processInfo.systemUptime - repaintAt)s")
         let recoveredSeconds = ProcessInfo.processInfo.systemUptime - retryAt
         print("attach QA blank=\(blankReplacement) retry=\(retrySeconds)s revealed=\(recoveredSeconds)s")
         XCTAssertLessThan(recoveredSeconds, 5, "waiting for input on an already-ready terminal")

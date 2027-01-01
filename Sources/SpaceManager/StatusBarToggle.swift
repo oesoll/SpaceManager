@@ -55,7 +55,13 @@ final class StatusBarToggle: NSObject {
     func show() {
         if NSApp.isHidden { NSApp.unhide(nil) }
         NSApp.activate(ignoringOtherApps: true)
-        let windows = NSApp.orderedWindows.filter(Self.isWorkWindow)
+        let live = WorkspaceWindowRegistry.shared.liveEntries().map(\.window)
+        guard !live.isEmpty else {
+            WindowOpener.open?("main", WindowOpener.newWindowID())
+            return
+        }
+        let ordered = NSApp.orderedWindows.filter { live.contains($0) }
+        let windows = ordered + live.filter { !ordered.contains($0) }
         // 최소화했거나 닫아 둔 창만 있으면 앞으로 꺼낸다. 이미 떠 있으면 활성화만으로 겹친 순서 그대로 나온다.
         if !windows.contains(where: \.isVisible) {
             for window in windows.reversed() {

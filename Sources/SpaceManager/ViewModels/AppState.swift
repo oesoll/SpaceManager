@@ -9,6 +9,7 @@ class AppState: ObservableObject {
 
     let windowStateId: UUID
     let shouldCloseOnAppearance: Bool
+    private(set) var hasClosed = false
 
     /// NSWindow가 다시 붙을 때 적용할 일반 프레임과 표시 상태.
     private(set) var restoredWindowFrame: WindowFrameState?
@@ -17,7 +18,9 @@ class AppState: ObservableObject {
 
     /// 이 창이 소유한 워크스페이스 목록 (창별 독립 — 전역 공유 아님)
     @Published var workspaces: [Workspace] = []
-    @Published var selectedWorkspace: Workspace?
+    @Published var selectedWorkspace: Workspace? {
+        didSet { if oldValue?.id != selectedWorkspace?.id { cancelLayoutSplit() } }
+    }
     @Published var selectedProject: Project?
 
     /// 배치 데이터가 있는 워크스페이스의 패널 터미널과 화면 쪽 상태.
@@ -45,7 +48,10 @@ class AppState: ObservableObject {
             sharedStorage.removeWindowState(id: requestedWindowStateId)
         }
         let claimed: WindowState?
-        if let requestedWindowStateId, !discardRequestedState {
+        if discardRequestedState {
+            // A scene about to dismiss must never claim another window’s workspaces.
+            claimed = nil
+        } else if let requestedWindowStateId {
             claimed = sharedStorage.claimWindowState(id: requestedWindowStateId)
         } else {
             // scene value가 없던 구 버전/최초 기본 창만 순번 migration을 거친다.
@@ -66,7 +72,7 @@ class AppState: ObservableObject {
 
         if let claimed {
             restore(from: claimed)
-        } else if storage.windowStates.isEmpty && !storage.workspaces.isEmpty {
+        } else if !discardRequestedState && storage.windowStates.isEmpty && !storage.workspaces.isEmpty {
             // 업그레이드 경로: 창 상태가 하나도 없으면 레거시 전역 목록(workspaces.json)을
             // 첫 창으로 1회 이관한다. 이후 생성되는 새 창(Cmd+N)은 빈 목록으로 시작.
             workspaces = storage.workspaces
@@ -80,12 +86,21 @@ class AppState: ObservableObject {
         WorkspaceWindowRegistry.shared.register(self)
     }
 
-    deinit {
+    // SwiftUI can retain a closed scene. Release its claim now, not when ARC happens
+    // to drop it, and never let a late callback overwrite a reopened window.
+    func windowDidClose() {
+        guard !hasClosed, !AppTermination.isTerminating else { return }
+        if !workspaces.isEmpty { persistWindowState() }
+        hasClosed = true
+        layoutTerminals.prune(keeping: []) // Detach viewers; the session layer keeps the processes.
         WorkspaceWindowRegistry.shared.unregister(self)
-        // 창이 닫히면 그 창의 상태를 제거. 앱 종료 시에는 유지해야 하므로 가드
-        // (macOS는 종료 시 deinit을 보장하지 않지만, 호출되는 경우를 방어)
-        if !AppTermination.isTerminating {
-            WorkspaceStorage.shared.removeWindowState(id: windowStateId)
+        storage.releaseWindowState(id: windowStateId)
+    }
+
+    deinit {
+        if !hasClosed && !AppTermination.isTerminating {
+            WorkspaceWindowRegistry.shared.unregister(self)
+            storage.releaseWindowState(id: windowStateId)
         }
     }
 
@@ -108,7 +123,8 @@ class AppState: ObservableObject {
     }
 
     func persistWindowState(deferSelectionSave: Bool = false) {
-        WorkspaceStorage.shared.updateWindowState(WindowState(
+        guard !hasClosed else { return }
+        storage.updateWindowState(WindowState(
             id: windowStateId,
             selectedWorkspaceId: selectedWorkspace?.id,
             workspaces: workspaces,

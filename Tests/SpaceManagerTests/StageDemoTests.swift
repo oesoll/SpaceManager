@@ -56,7 +56,7 @@ final class StageDemoTests: XCTestCase {
         let card = NSView(frame: NSRect(origin: .zero, size: size))
         card.wantsLayer = true
         card.appearance = NSAppearance(named: .darkAqua)
-        card.layer?.backgroundColor = NSColor(red: 0x1e / 255.0, green: 0x1e / 255.0, blue: 0x1e / 255.0, alpha: 1).cgColor
+        card.layer?.backgroundColor = NSColor(red: 0x1b / 255.0, green: 0x1c / 255.0, blue: 0x1f / 255.0, alpha: 1).cgColor
         window.appearance = NSAppearance(named: .darkAqua)
         let host = TerminalHostView(frame: card.bounds.insetBy(dx: 14, dy: 12))
         card.addSubview(host)

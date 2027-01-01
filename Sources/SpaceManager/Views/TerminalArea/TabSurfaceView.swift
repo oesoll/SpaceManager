@@ -12,7 +12,7 @@ struct TabSurfaceView: View {
 
 private struct TabSurfaceContent: View {
     @EnvironmentObject private var appState: AppState
-    @ObservedObject var directory: PeerDirectory
+    let directory: PeerDirectory
     @ObservedObject var layouts: LayoutDirectory
     @ObservedObject var interaction: LayoutInteraction
     /// 이 창에서 지금 워크스페이스의, 한 번이라도 보인 탭.
@@ -41,13 +41,17 @@ private struct TabSurfaceContent: View {
     /// 고른 워크스페이스의 배치와 지금 보일 탭.
     private var layoutTab: (WorkspaceLayout, WorkspaceLayout.Tab, Workspace)? {
         guard let workspace = appState.selectedWorkspace,
-              let layout = layouts.layouts[appState.layoutKey(for: workspace)], let tab = appState.displayedTab(of: layout) else { return nil }
+              let current = layouts.layouts[appState.layoutKey(for: workspace)] else { return nil }
+        let layout = interaction.presentation(of: current)
+        guard let tab = appState.displayedTab(of: layout) else { return nil }
         return (layout, tab, workspace)
     }
 
     /// 지금 보이는 탭(배치 키/탭). 바뀌면 떠난 패널의 마지막으로 보인 때를 적는다.
     private var displayedTabKey: String? {
-        layoutTab.map { LayoutInteraction.tabKey($0.0, $0.1.id) }
+        guard let (layout, tab, workspace) = layoutTab,
+              interaction.pendingTab != appState.layoutKey(for: workspace) else { return nil }
+        return LayoutInteraction.tabKey(layout, tab.id)
     }
 
     /// 이 워크스페이스에 배치가 있는지 아직 모른다 — 빈 카드로 기다린다.
@@ -71,10 +75,6 @@ private struct TabSurfaceContent: View {
             if layoutUndecided {
                 EmptyCard()
                     .transition(.identity)
-            } else if let (layout, _, workspace) = layoutTab, interaction.pendingTab == appState.layoutKey(for: workspace) {
-                // 새 탭: 탭 전체가 고르는 상자 하나다.
-                PickerCardStandalone { terminalPicker(layout: layout, workspace: workspace, placement: "새 탭") }
-                    .transition(.identity)
             } else if let (layout, tab, workspace) = layoutTab {
                 // 한 번 본 탭은 떼지 않고 겹쳐 둔다. 탭마다 새로 지으면 전환할 때마다 메인 스레드가 40–70ms
                 // 멈추고(프레임 2–4장), 다시 붙은 터미널이 첫 장면을 그리기 전까지 빈 카드가 비쳤다(10/31
@@ -83,16 +83,18 @@ private struct TabSurfaceContent: View {
                 // — 여러 워크스페이스의 탭을 다 들고 있으면 돌아올 때 한꺼번에 지어 오히려 느리다.
                 let layoutKey = LayoutDirectory.key(workspace: layout.workspace, host: layout.host)
                 let mounted = visited.key == layoutKey ? visited.tabs : []
-                let order = layout.tabs.map(\.id)
-                let shownIndex = order.firstIndex(of: tab.id) ?? 0
+                let picking = interaction.pendingTab == layoutKey
+                let shownIndex = layout.tabs.firstIndex { $0.id == tab.id } ?? 0
+                let visibleID = picking ? nil : tab.id
                 // 처음 보는 탭은 지금 막 생겨나므로, 전에 보던 탭과의 자리로 들어올 쪽을 정한다.
                 let entering = CGFloat(lastTab.key == layoutKey ? (shownIndex - lastTab.index).signum() : 0)
                 ZStack {
-                    ForEach(layout.tabs.filter { $0.id == tab.id || mounted.contains($0.id) }) { each in
-                        let shown = each.id == tab.id
+                    ForEach(Array(layout.tabs.enumerated()).filter { $0.element.id == tab.id || mounted.contains($0.element.id) },
+                            id: \.element.id) { index, each in
+                        let shown = each.id == visibleID
                         // 숨은 탭은 탭 막대에서 놓인 쪽(지금 탭의 오른쪽이면 오른쪽)으로 살짝 비켜 있다. 고르면 그
                         // 자리에서 가운데로 들어오고, 떠나는 탭은 반대쪽으로 밀리며 흐려진다.
-                        let side = CGFloat(((order.firstIndex(of: each.id) ?? 0) - shownIndex).signum())
+                        let side: CGFloat = picking ? -1 : CGFloat((index - shownIndex).signum())
                         Group {
                             let target = LayoutPresetDestination(workspaceKey: layoutKey, tabID: each.id)
                             if interaction.pendingLayoutPreset == target {
@@ -106,21 +108,30 @@ private struct TabSurfaceContent: View {
                                 }
                             } else {
                                 LayoutTabView(layout: layout, tab: each, workspace: workspace, interaction: interaction,
-                                              directory: directory, picker: { pending in
-                                    AnyView(terminalPicker(layout: layout, workspace: workspace,
-                                                           placement: pending.dir == .row ? "오른쪽 분할" : "아래쪽 분할"))
-                                }, isShown: shown)
+                                              directory: directory, isShown: shown)
                             }
                         }
                         .offset(x: shown || reduceMotion ? 0 : side * Self.tabSlide)
                         .opacity(shown ? 1 : 0)
-                        .allowsHitTesting(shown)
-                        .accessibilityHidden(!shown)
+                        .allowsHitTesting(shown && interaction.draft == nil)
+                        .accessibilityHidden(!shown || interaction.draft != nil)
                         .zIndex(shown ? 1 : 0)
-                        .animation(shown ? switchAnimation : Self.leaving, value: tab.id)
+                        .animation(shown ? switchAnimation : Self.leaving, value: visibleID)
                         .transition(reduceMotion ? .opacity : .offset(x: entering * Self.tabSlide).combined(with: .opacity))
                     }
+                    // 같은 뷰를 옮겨야 전환 중에도 이름 입력과 한글 조합이 이어진다.
+                    if let draft = interaction.draft, draft.isIn(layoutKey, tab) {
+                        PlacementEditor(draft: draft, root: interaction.root(of: tab, in: layout)) {
+                            terminalPicker(layout: layout, workspace: workspace, placement: draft.placement)
+                        }
+                        .id(ObjectIdentifier(draft.context))
+                        .transition(.asymmetric(insertion: reduceMotion ? .opacity : .offset(y: 8).combined(with: .opacity),
+                                                removal: .opacity.animation(Self.leaving)))
+                        .zIndex(2)
+                    }
                 }
+                .animation(switchAnimation, value: interaction.draft?.paneID)
+                .animation(switchAnimation, value: picking)
                 .id(layoutKey)
                 // 워크스페이스를 바꾸면 사이드바에서 놓인 쪽(아래면 아래)에서 올라온다. 떠나는 쪽은 제자리에서 흐려진다
                 // — 떠나는 화면의 방향은 그 화면이 마지막으로 그려질 때 정해져 있어 이번 방향을 알 수 없다.
@@ -146,6 +157,14 @@ private struct TabSurfaceContent: View {
             }
         }
         .animation(switchAnimation, value: appState.selectedWorkspace?.id)
+        .alert("패널을 옮기지 못했습니다", isPresented: Binding(
+            get: { interaction.moveError != nil },
+            set: { if !$0 { interaction.moveError = nil } }
+        )) {
+            Button("닫기", role: .cancel) { interaction.moveError = nil }
+        } message: {
+            Text(interaction.moveError ?? "")
+        }
         .alert("프리셋용 탭을 열지 못했습니다", isPresented: Binding(
             get: { interaction.presetTabError != nil },
             set: { if !$0 { interaction.presetTabError = nil } }
@@ -196,20 +215,25 @@ private struct TabSurfaceContent: View {
                !updated.tabs.contains(where: { $0.id == target.tabID }) {
                 appState.dismissLayoutPreset(target)
             }
-            // 파일이 따라잡았으면 화면 쪽 임시 상태를 걷는다.
-            if let layout = layoutTab?.0 { appState.settleLayoutOverrides(layout) }
+            // 미리보기용 배치가 아니라 실제 파일이 따라잡았을 때만 임시 상태를 걷는다.
+            if let workspace = appState.selectedWorkspace, let layout = current[appState.layoutKey(for: workspace)] {
+                appState.settleLayoutOverrides(layout)
+            }
         }
     }
 }
 
 extension TabSurfaceContent {
     @ViewBuilder
-    fileprivate func terminalPicker(layout: WorkspaceLayout, workspace: Workspace, placement: String) -> some View {
+    fileprivate func terminalPicker(layout: WorkspaceLayout, workspace: Workspace, placement: TerminalPlacement) -> some View {
         if let context = interaction.pendingContext {
             let taken = Set(directory.agents.map(\.name)).union(context.backgroundSessions.map(\.name))
                 .union(layout.panes.values.compactMap(\.session))
             AgentPickerView(
-                destination: "\(workspace.name) · \(layout.host) · \(placement)",
+                drag: placement == .tab ? nil : appState.addHandlers(for: layout),
+                destination: "\(workspace.name) · \(layout.host)",
+                placement: placement,
+                onPlacement: { appState.chooseTerminalPlacement($0, in: layout) },
                 shellDirectory: workspace.isRemote ? workspace.remoteDirectoryPath : workspace.rootPath,
                 harnessDirectory: layout.cwd,
                 context: context,
@@ -237,7 +261,7 @@ private struct AreaCard<Content: View>: View {
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .background(Color(Chrome.pane))
                 .clipShape(NotchedCardShape(cuts: cuts))
-                .overlay(PaneRim(isFocused: focused, radius: ContentView.cardRadius, cuts: cuts))
+                .overlay { if focused { PaneRim(isFocused: true, radius: ContentView.cardRadius) } }
         }
     }
 }
@@ -344,7 +368,7 @@ struct TabStripBar: View {
 
     var body: some View {
         if let workspace = appState.selectedWorkspace, let layout = layouts.layouts[appState.layoutKey(for: workspace)] {
-            layoutStrip(layout)
+            layoutStrip(interaction.presentation(of: layout))
         }
     }
 
@@ -359,7 +383,8 @@ struct TabStripBar: View {
         var items = layout.tabs.map { tab in
             WorkspaceTabStrip.Item(id: tab.id, name: tab.name, isActive: tab.id == active,
                                    attention: appState.layoutRollup(tab: tab, in: layout, directory: peers),
-                                   isZoomed: tab.zoom != nil, canClose: layout.tabs.count > 1,
+                                   isZoomed: tab.zoom != nil, canClose: layout.tabs.count > 1 && interaction.draft == nil,
+                                   endsShell: tab.root.paneIDs.contains { layout.panes[$0]?.session == nil },
                                    notices: appState.layoutNotices(tab: tab, in: layout, directory: peers).map(\.id),
                                    canMoveToFine: appState.movableToFine(tab: tab, in: layout) != nil)
         }
@@ -372,7 +397,7 @@ struct TabStripBar: View {
                 if id == "pending-tab" { return }
                 appState.selectLayoutTab(id, in: layout)
             },
-            onClose: { appState.closeLayoutTab($0, in: layout) },
+            onClose: { appState.requestLayoutClose(.tab($0), in: layout) },
             onRename: { appState.renameLayoutTab($0, to: $1, in: layout) },
             onMove: { appState.moveLayoutTab($0, to: $1, in: layout) },
             onMoveToFine: { id in
@@ -388,30 +413,37 @@ struct TabStripBar: View {
                 }
             },
             onNewPresetTab: { appState.openLayoutPresetTab(in: layout) },
+            onNewTab: {
+                if picking { appState.cancelLayoutSplit() }
+                else { appState.beginLayoutNewTab(in: layout) }
+            },
+            addDrag: interaction.draft == nil ? appState.addHandlers(for: layout) : nil,
             isAddingPane: addingPane,
-            canAddPane: !editingPreset && !interaction.isOpeningPresetTab,
+            canAddPane: !editingPreset && !interaction.isOpeningPresetTab && interaction.launchPreview == nil,
             canOpenPresetTab: interaction.pendingLayoutPreset == nil && !interaction.isOpeningPresetTab,
             maxWidth: maxWidth)
     }
 }
 
-/// 탭 전체를 차지하는 고르는 상자(새 탭).
-struct PickerCardStandalone<Content: View>: View {
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        ScrollView {
-            content
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.top, 48)
-        }
-        .scrollIndicators(.never)
-        .modifier(AreaCardShape())
+extension AppState {
+    func addHandlers(for layout: WorkspaceLayout) -> PaneDragHandlers? {
+        guard let tab = displayedTab(of: layout) else { return nil }
+        let interaction = layoutInteraction
+        let session = interaction.paneDrag
+        return PaneDragHandlers(changed: { _, point in
+            session.update(at: point, moving: nil, in: layout, tab: tab,
+                           root: interaction.root(of: tab, in: layout), draft: interaction.pending)
+        }, ended: { [weak self] in
+            guard case .split(let id, let side) = session.finish(in: layout, tab: tab),
+                  let self, let current = self.selectedLayout, current.workspace == layout.workspace,
+                  current.host == layout.host, self.displayedTab(of: current)?.id == tab.id else { return }
+            self.chooseTerminalPlacement(TerminalPlacement(side), in: current, beside: id)
+        }, cancelled: session.clear)
     }
 }
 
 /// `AreaCard`와 같은 모양을 이미 있는 뷰에 입힌다(스크롤 뷰처럼 자기 크기를 정하는 것).
-private struct AreaCardShape: ViewModifier {
+struct AreaCardShape: ViewModifier {
     @Environment(\.bottomNotch) private var notch
 
     func body(content: Content) -> some View {
@@ -420,7 +452,7 @@ private struct AreaCardShape: ViewModifier {
             content
                 .background(Color(Chrome.pane))
                 .clipShape(NotchedCardShape(cuts: cuts))
-                .overlay(PaneRim(isFocused: true, radius: ContentView.cardRadius, cuts: cuts))
+                .overlay(PaneRim(isFocused: true, radius: ContentView.cardRadius))
         }
     }
 }
