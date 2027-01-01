@@ -41,13 +41,51 @@ final class PeerStreamTests: XCTestCase {
         XCTAssertEqual(directory.unreachable, [])
     }
 
-    @MainActor private func run(_ script: String, until done: @escaping ([PeerListing], Int) -> Bool) async throws -> ([PeerListing], Int) {
+    func testEmptyMachineIsNotConfusedWithAnUnreachableOne() throws {
+        let directory = PeerDirectory(command: [], localHost: "local")
+        var roster = PeerRoster()
+        for host in ["one", "two"] {
+            _ = roster.take(try change(#"{"host":"\#(host)","generation":"g","seq":1,"reset":true,"peers":[\#(row(host, "idle", host: host))]}"#))
+        }
+        directory.apply(roster.listing)
+        _ = roster.take(try change(#"{"host":"two","down":"no reply"}"#))
+        _ = roster.take(try change(#"{"host":"one","generation":"g","seq":2,"removed":["one"]}"#))
+        directory.apply(roster.listing)
+        XCTAssertEqual(directory.agents.map(\.host), ["two"])
+        XCTAssertTrue(directory.agents[0].isStale)
+        _ = roster.take(try change(#"{"host":"two","generation":"g2","seq":1,"reset":true,"peers":[]}"#))
+        directory.apply(roster.listing)
+        XCTAssertTrue(directory.agents.isEmpty)
+    }
+
+    func testReconnectKeepsPendingAndDownHostsButDropsUnreportedOnes() throws {
+        let directory = PeerDirectory(command: [], localHost: "local")
+        let hosts = ["one", "two"]
+        var roster = PeerRoster()
+        for host in hosts {
+            _ = roster.take(try change(#"{"host":"\#(host)","generation":"g","seq":1,"reset":true,"peers":[\#(row(host, "idle", host: host))]}"#))
+        }
+        directory.apply(roster.listing)
+        roster = PeerRoster(previousHosts: Set(hosts))
+        _ = roster.take(try change(#"{"host":"local","generation":"g","seq":1,"reset":true,"peers":[]}"#))
+        directory.apply(roster.listing)
+        XCTAssertEqual(directory.agents.map(\.isStale), [true, true])
+        _ = roster.take(try change(#"{"host":"two","down":"lost"}"#))
+        XCTAssertTrue(roster.finishInitialSnapshot())
+        directory.apply(roster.listing)
+        XCTAssertEqual(directory.agents.map(\.host), ["two"])
+        XCTAssertEqual(directory.unreachable, ["lost"])
+    }
+
+    @MainActor private func run(_ script: String, hostLimit: TimeInterval = 65, retryDelay: TimeInterval = 1,
+                                until done: @escaping ([PeerListing], Int) -> Bool) async throws -> ([PeerListing], Int) {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("peer-\(UUID().uuidString)")
         try ("#!/bin/sh\n" + script).write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
         defer { try? FileManager.default.removeItem(at: file) }
         var heard: [PeerListing] = [], unavailable = 0
-        let stream = PeerStream(command: [file.path], onListing: { heard.append($0) }, onUnavailable: { unavailable += 1 })
+        let stream = PeerStream(command: [file.path], hostLimit: hostLimit, retryDelay: retryDelay,
+                                onListing: { heard.append($0) }, onUnavailable: { unavailable += 1 })
         stream.start()
         for _ in 0..<80 where !done(heard, unavailable) { try await Task.sleep(nanoseconds: 50_000_000) }
         stream.stop()
@@ -66,5 +104,57 @@ final class PeerStreamTests: XCTestCase {
         let (heard, unavailable) = try await run("echo '{\"peers\": [], \"hidden\": 0}'") { _, unavailable in unavailable > 0 }
         XCTAssertEqual(unavailable, 1)
         XCTAssertTrue(heard.isEmpty)
+    }
+
+    func testRepeatedDisconnectsAfterOneResetFallBack() async throws {
+        let script = #"echo '{"host":"local","generation":"g","seq":1,"reset":true,"peers":[]}'; sleep 0.06"#
+        let (_, unavailable) = try await run(script, retryDelay: 0.01) { _, failures in failures > 0 }
+        XCTAssertEqual(unavailable, 1)
+    }
+
+    func testOneSilentMachineCannotHideBehindOtherHeartbeats() async throws {
+        let script = """
+        echo '{"host":"quiet","generation":"g","seq":1,"reset":true,"peers":[]}'
+        echo '{"host":"busy","generation":"g","seq":1,"reset":true,"peers":[]}'
+        i=2
+        while [ "$i" -lt 50 ]; do
+          sleep 0.08
+          printf '{"host":"busy","generation":"g","seq":%s}\\n' "$i"
+          i=$((i+1))
+        done
+        """
+        let (heard, _) = try await run(script, hostLimit: 0.4, retryDelay: 0.01) { rows, _ in rows.count > 1 }
+        XCTAssertGreaterThanOrEqual(heard.count, 2)
+    }
+
+    @MainActor func testMissingExecutableFallsBackImmediately() {
+        var failures = 0
+        let stream = PeerStream(command: ["/missing-\(UUID())"], onListing: { _ in XCTFail() }, onUnavailable: { failures += 1 })
+        stream.start()
+        XCTAssertFalse(stream.isRunning)
+        XCTAssertEqual(failures, 1)
+    }
+
+    @MainActor func testUnavailableWatchDisplaysThePolledList() async throws {
+        let snapshot = #"{"peers":[\#(row("polled", "idle", host: "local"))]}"#
+        for watch in [["/missing-\(UUID())"], ["/bin/echo", #"{"peers":[]}"#]] {
+            let directory = PeerDirectory(command: ["/bin/echo", snapshot], localHost: "local", watchCommand: watch)
+            directory.setVisible(true)
+            defer { directory.setVisible(false) }
+            for _ in 0..<80 where directory.agents.isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
+            XCTAssertEqual(directory.agents.map(\.id), ["polled"])
+        }
+    }
+
+    @MainActor func testLateSnapshotDoesNotReplaceStream() async throws {
+        let old = #"{"peers":[\#(row("old", "idle", host: "local"))]}"#
+        let fresh = #"{"host":"local","generation":"g","seq":1,"reset":true,"peers":[\#(row("new", "idle", host: "local"))]}"#
+        let directory = PeerDirectory(command: ["/bin/sh", "-c", "sleep 1; echo '\(old)'"], localHost: "local",
+                                      watchCommand: ["/bin/sh", "-c", "echo '\(fresh)'; sleep 2"])
+        directory.refresh()
+        directory.setVisible(true)
+        defer { directory.setVisible(false) }
+        try await Task.sleep(nanoseconds: 1_400_000_000)
+        XCTAssertEqual(directory.agents.map(\.id), ["new"])
     }
 }

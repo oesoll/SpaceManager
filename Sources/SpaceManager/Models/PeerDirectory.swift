@@ -113,18 +113,22 @@ enum AgentAttention: Int, Comparable {
 struct PeerListing: Decodable {
     let peers: [PeerAgent]
     let unreachable: [String]
+    /// A stream identifies missing machines. A legacy snapshot only has diagnostic strings.
+    let staleHosts: Set<String>?
 
     enum CodingKeys: String, CodingKey { case peers, unreachable }
 
-    init(peers: [PeerAgent], unreachable: [String] = []) {
+    init(peers: [PeerAgent], unreachable: [String] = [], staleHosts: Set<String>? = nil) {
         self.peers = peers
         self.unreachable = unreachable
+        self.staleHosts = staleHosts
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         peers = try c.decode([PeerAgent].self, forKey: .peers)
         unreachable = (try? c.decodeIfPresent([String].self, forKey: .unreachable)) ?? []
+        staleHosts = nil
     }
 
     static func decode(_ data: Data) throws -> PeerListing {
@@ -202,6 +206,7 @@ final class PeerDirectory: ObservableObject {
     }
 
     private let command: [String]
+    private let watchCommand: [String]?
     private let localHost: String
     private let visibilityID = UUID()
     private var owners = Set<UUID>()
@@ -215,11 +220,13 @@ final class PeerDirectory: ObservableObject {
     private var dismissedEpisodes = Set<String>()
     private let queue = DispatchQueue(label: "SpaceManager.PeerDirectory", qos: .utility)
 
-    init(command: [String] = PeerDirectory.defaultCommand, localHost: String = PeerDirectory.readLocalHost()) {
+    init(command: [String] = PeerDirectory.defaultCommand, localHost: String = PeerDirectory.readLocalHost(),
+         watchCommand: [String]? = nil) {
         self.command = command
+        self.watchCommand = watchCommand ?? (command == Self.defaultCommand ? command + ["--watch"] : nil)
         self.localHost = localHost
         sessionWatcher.onPathsChange = { [weak self] paths, rescan in
-            guard let self, self.visible, rescan || paths.contains(where: { $0.hasSuffix(".json") }) else { return }
+            guard let self, self.visible, !self.streaming, rescan || paths.contains(where: { $0.hasSuffix(".json") }) else { return }
             if rescan { self.sessionWatcher.start(path: Self.localSessionPath) }
             self.changePending = true
             if !self.inFlight { self.scheduleRead(after: self.nextAllowedRead.timeIntervalSinceNow) }
@@ -246,22 +253,29 @@ final class PeerDirectory: ObservableObject {
     /// 바뀐 행만 흘려 주는 같은 목록. 듣는 동안은 목록을 읽지 않는다.
     private var stream: PeerStream?
     private var streaming = false
+    private var generation = 0
     private var streamRetry = Date.distantPast
     private var streamStop: DispatchWorkItem?
 
     private func startStream() -> Bool {
         streamStop?.cancel()
         streamStop = nil
+        if streaming { return true }  // includes a scheduled reconnect
+        guard let watchCommand, Date() >= streamRetry else { return false }
         return MainActor.assumeIsolated {
-            if streaming, stream?.isRunning == true { return true }
-            guard command == Self.defaultCommand, Date() >= streamRetry else { return false }
-            let stream = self.stream ?? PeerStream(command: Self.defaultCommand + ["--watch"],
+            let stream = self.stream ?? PeerStream(command: watchCommand,
+                                                   previousHosts: { [weak self] in Set(self?.agents.map(\.host) ?? []) },
                                                    onListing: { [weak self] in self?.apply($0) },
                                                    onUnavailable: { [weak self] in self?.streamEnded() })
             self.stream = stream
+            generation += 1  // an older snapshot can still be in flight
+            sessionWatcher.stop()
+            timer?.invalidate()
+            timer = nil
             streaming = true
             stream.start()
-            return streaming
+            // A synchronous failure has already started the fallback.
+            return true
         }
     }
 
@@ -327,7 +341,7 @@ final class PeerDirectory: ObservableObject {
         setVisible(false)
     }
 
-    private func setVisible(_ visible: Bool) {
+    func setVisible(_ visible: Bool) {
         self.visible = visible
         timer?.invalidate()
         timer = nil
@@ -352,12 +366,13 @@ final class PeerDirectory: ObservableObject {
 
     /// 지금 한 번 읽고, 다 읽은 뒤에 다음 번을 잡는다(겹쳐 돌지 않는다).
     func refresh() {
+        if visible && startStream() { return }
         guard !inFlight, !streaming else { return }
         inFlight = true
         changePending = false
         timer?.invalidate()
         timer = nil
-        let command = command
+        let command = command, generation = generation
         queue.async { [weak self] in
             let started = Date()
             let listing = Self.run(command)
@@ -365,6 +380,10 @@ final class PeerDirectory: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.inFlight = false
+                guard generation == self.generation else {
+                    if self.visible && !self.streaming { self.refresh() }
+                    return
+                }
                 if let listing {
                     self.quietReads = listing.peers == self.agents && listing.unreachable.isEmpty ? self.quietReads + 1 : 0
                     self.apply(listing)
@@ -388,15 +407,21 @@ final class PeerDirectory: ObservableObject {
         }
     }
 
-    /// 새 목록을 받아 게시한다. 원격 하나가 응답하지 않으면 그 기기의 지난 행을 흐리게 남긴다.
-    /// 오류 문자열에는 기기 이름이 없으므로, 실패가 있는 동안 사라진 원격 기기 전체를 끊긴 것으로 본다.
+    /// 구독에서 끊겼거나 첫 응답을 기다리는 기기만 지난 행을 흐리게 남긴다.
+    /// 구형 목록은 오류의 기기를 특정할 수 없어 빠진 원격 기기 전체를 보존한다.
     func apply(_ listing: PeerListing, now: Date = Date()) {
         var rows = listing.peers
-        if !listing.unreachable.isEmpty {
+        var stale = listing.staleHosts ?? []
+        if listing.staleHosts == nil && !listing.unreachable.isEmpty {
             let present = Set(rows.map(\.host))
-            let kept = agents.filter { !isLocalHost($0.host) && !present.contains($0.host) }
-                .map { row -> PeerAgent in var row = row; row.isStale = true; return row }
-            rows += kept
+            stale = Set(agents.map(\.host)).subtracting(present)
+            stale.remove(localHost)
+        }
+        if !stale.isEmpty {
+            for var row in agents where stale.contains(row.host) {
+                row.isStale = true
+                rows.append(row)
+            }
         }
         if rows != agents {
             paneIndex.update(rows)

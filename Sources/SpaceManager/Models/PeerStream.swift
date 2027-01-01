@@ -34,26 +34,41 @@ struct PeerRoster {
     private var machines: [String: Machine] = [:]
     private var order: [String] = []
     private var down: [String: String] = [:]
+    private var pending: Set<String>
+
+    init(previousHosts: Set<String> = []) {
+        pending = previousHosts
+    }
+
+    /// A machine omitted altogether on reconnect may have been removed from the configuration.
+    mutating func finishInitialSnapshot() -> Bool {
+        guard !pending.isEmpty else { return false }
+        pending.removeAll()
+        return true
+    }
 
     var isEmpty: Bool { machines.isEmpty && down.isEmpty }
     var listing: PeerListing {
-        PeerListing(peers: order.flatMap { down[$0] == nil ? machines[$0]?.rows ?? [] : [] }, unreachable: order.compactMap { down[$0] })
+        PeerListing(peers: order.flatMap { down[$0] == nil ? machines[$0]?.rows ?? [] : [] },
+                    unreachable: order.compactMap { down[$0] }, staleHosts: pending.union(down.keys))
     }
 
     /// gap: 빠진 줄이 있다. 처음부터 다시 받아야 한다.
     mutating func take(_ change: PeerChange) -> Outcome {
+        pending.remove(change.host)
         if !order.contains(change.host) { order.append(change.host) }
         if let reason = change.down {
             defer { down[change.host] = reason }
             return down[change.host] == reason ? .same : .changed
         }
         guard let generation = change.generation, let seq = change.seq else { return .gap }
-        let wasDown = down.removeValue(forKey: change.host) != nil
         if change.reset == true {
+            down[change.host] = nil
             machines[change.host] = Machine(generation: generation, seq: seq, rows: change.peers ?? [])
             return .changed
         }
-        guard var machine = machines[change.host], machine.generation == generation, machine.seq + 1 == seq else { return .gap }
+        guard down[change.host] == nil, var machine = machines[change.host], machine.generation == generation,
+              machine.seq < Int.max, machine.seq + 1 == seq else { return .gap }
         machine.seq = seq
         let before = machine.rows
         if let removed = change.removed, !removed.isEmpty {
@@ -64,7 +79,7 @@ struct PeerRoster {
             if let at = machine.rows.firstIndex(where: { $0.id == peer.id }) { machine.rows[at] = peer } else { machine.rows.append(peer) }
         }
         machines[change.host] = machine
-        return wasDown || machine.rows != before ? .changed : .same
+        return machine.rows != before ? .changed : .same
     }
 }
 
@@ -73,6 +88,7 @@ struct PeerRoster {
 @MainActor
 final class PeerStream {
     private let command: [String]
+    private let previousHosts: () -> Set<String>
     private let onListing: (PeerListing) -> Void
     /// 이 기기의 peer가 아직 --watch를 모르거나 계속 끊긴다. 부르는 쪽이 예전처럼 읽는다.
     private let onUnavailable: () -> Void
@@ -80,13 +96,24 @@ final class PeerStream {
     private var roster = PeerRoster()
     private var publish: DispatchWorkItem?
     private var silence: DispatchWorkItem?
+    private var initialSnapshot: DispatchWorkItem?
+    private var deadlines: [String: DispatchTime] = [:]
+    private var started = DispatchTime.now()
     private var attempt = 0
     /// 20초마다 빈 줄이라도 온다.
     static let silenceLimit: TimeInterval = 50
     static let firstLineLimit: TimeInterval = 12
+    // Older remote peers are polled every 45 seconds. Allow the RPC time as well.
+    private let hostLimit: TimeInterval
+    private let retryDelay: TimeInterval
 
-    init(command: [String], onListing: @escaping (PeerListing) -> Void, onUnavailable: @escaping () -> Void) {
+    init(command: [String], previousHosts: @escaping () -> Set<String> = { [] },
+         hostLimit: TimeInterval = 65, retryDelay: TimeInterval = 1,
+         onListing: @escaping (PeerListing) -> Void, onUnavailable: @escaping () -> Void) {
         self.command = command
+        self.previousHosts = previousHosts
+        self.hostLimit = hostLimit
+        self.retryDelay = retryDelay
         self.onListing = onListing
         self.onUnavailable = onUnavailable
     }
@@ -94,7 +121,10 @@ final class PeerStream {
     var isRunning: Bool { process != nil }
 
     func start() {
-        guard process == nil, let executable = command.first, FileManager.default.isExecutableFile(atPath: executable) else { return }
+        guard process == nil else { return }
+        guard let executable = command.first, FileManager.default.isExecutableFile(atPath: executable) else {
+            return onUnavailable()
+        }
         let process = Process(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = Array(command.dropFirst())
@@ -111,8 +141,8 @@ final class PeerStream {
             guard !changes.isEmpty else { return }
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.take(changes, from: process) } }
         }
-        process.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.ended(process) } }
+        process.terminationHandler = { [weak self] source in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.ended(source) } }
         }
         do { try process.run() } catch {
             output.fileHandleForReading.readabilityHandler = nil
@@ -120,7 +150,14 @@ final class PeerStream {
             return
         }
         self.process = process
-        roster = PeerRoster()
+        started = .now()
+        roster = PeerRoster(previousHosts: previousHosts())
+        let finish = DispatchWorkItem { [weak self] in
+            guard let self, self.process === process, !self.roster.isEmpty else { return }
+            if self.roster.finishInitialSnapshot() { self.schedulePublish() }
+        }
+        initialSnapshot = finish
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.firstLineLimit, execute: finish)
         expectLine(within: Self.firstLineLimit)
     }
 
@@ -136,6 +173,10 @@ final class PeerStream {
         publish = nil
         silence?.cancel()
         silence = nil
+        initialSnapshot?.cancel()
+        initialSnapshot = nil
+        deadlines.removeAll()
+        (running?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         if let running, running.isRunning { running.terminate() }
     }
 
@@ -148,8 +189,10 @@ final class PeerStream {
             case .same: break
             case .changed: schedulePublish()
             }
+            deadlines[change.host] = change.down == nil ? .now() + hostLimit : nil
         }
-        attempt = 0
+        // One good reset followed by EOF is a failed stream too. Require a sustained connection.
+        if DispatchTime.now() >= started + Self.firstLineLimit { attempt = 0 }
         expectLine(within: Self.silenceLimit)
     }
 
@@ -173,7 +216,9 @@ final class PeerStream {
             self.ended(source)
         }
         silence = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: work)
+        // One healthy sender must not keep a silent machine's rows live indefinitely.
+        let global = DispatchTime.now() + limit
+        DispatchQueue.main.asyncAfter(deadline: min(global, deadlines.values.min() ?? global), execute: work)
     }
 
     private func ended(_ source: Process) {
@@ -183,7 +228,7 @@ final class PeerStream {
         attempt += 1
         // 한 줄도 못 받았으면 이 판에는 없는 기능이다. 받다가 끊겼으면 곧 다시 붙는다.
         guard heard, attempt < 4 else { attempt = 0; return onUnavailable() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Double(attempt)) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + retryDelay * Double(attempt)) { [weak self] in
             guard let self, self.process == nil, self.attempt > 0 else { return }
             self.start()
         }
